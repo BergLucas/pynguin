@@ -49,6 +49,11 @@ _logger = logging.getLogger(__name__)
 DEFAULT_LINES = 80
 #: Maximum number of lines a single ``read_module`` call returns.
 MAX_LINES = 150
+#: A module of at most this many lines counts as small: ``read_module(full=true)``
+#: then returns its whole source in one call (about 15k characters of context at
+#: typical line widths, the size of a regular full-context prompt).  A bigger
+#: module has to be read in ranges.
+FULL_READ_MAX_LINES = 400
 #: Each returned line is truncated to this many characters.
 MAX_LINE_LEN = 400
 #: Maximum number of symbols a single ``get_docstrings`` call resolves.
@@ -132,9 +137,12 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict] = {
     ),
     config.ContextTool.SOURCE: _tool(
         "read_module",
-        "Read numbered lines from the source file of a project module. Returns at "
-        f"most {MAX_LINES} lines per call; lines longer than {MAX_LINE_LEN} characters "
-        "are truncated. Use the outline's line numbers to target the read, or grep.",
+        "Read numbered lines from the source file of a project module. A call "
+        f"returns at most {MAX_LINES} lines; lines longer than {MAX_LINE_LEN} "
+        "characters are truncated. Use the outline's line numbers to target the "
+        f"read, or grep. For a small module (at most {FULL_READ_MAX_LINES} lines, "
+        "see the outline's header), pass full=true to get the whole source in one "
+        "call instead of reading it piece by piece.",
         {
             "module": _MODULE_ARG,
             "start_line": {
@@ -152,6 +160,14 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict] = {
             "grep": {
                 "type": "string",
                 "description": "Only keep lines containing this case-insensitive text.",
+            },
+            "full": {
+                "type": "boolean",
+                "description": (
+                    "Return the module's entire source, ignoring start_line and "
+                    f"end_line; only works for modules of at most "
+                    f"{FULL_READ_MAX_LINES} lines."
+                ),
             },
         },
         [],
@@ -342,9 +358,13 @@ class ModuleContextTools:
         out: list[str] = []
         for node in tree.body:
             self._outline_node(node, out)
+        header = f"# outline of {target.__name__} ({len(lines)} lines"
+        if len(lines) <= FULL_READ_MAX_LINES:
+            header += ", a small module: read_module(full=true) returns its whole source"
+        header += ")\n"
         if not out:
-            return f"# {target.__name__}: no top-level definitions"
-        return f"# outline of {target.__name__} ({len(lines)} lines)\n" + "\n".join(out)
+            return header + f"# {target.__name__}: no top-level definitions"
+        return header + "\n".join(out)
 
     def _outline_node(self, node: ast.stmt, out: list[str], indent: str = "") -> None:
         if isinstance(node, ast.ClassDef):
@@ -432,6 +452,8 @@ class ModuleContextTools:
         start_line: int = 1,
         end_line: int = 0,
         grep: str = "",
+        *,
+        full: bool = False,
     ) -> str:
         """Reads numbered lines from a project module's source file.
 
@@ -440,6 +462,8 @@ class ModuleContextTools:
             start_line: First line to read, 1-based.
             end_line: Last line to read; 0 selects :data:`DEFAULT_LINES` lines.
             grep: Only keep lines containing this text (case-insensitive).
+            full: Read the whole file in one call; only for modules of at most
+                :data:`FULL_READ_MAX_LINES` lines, and it ignores the range.
 
         Returns:
             The numbered lines, or a notice about the invalid or empty range.
@@ -450,6 +474,13 @@ class ModuleContextTools:
         lines = self._source_lines(target)
         if lines is None:
             return f"read_module: no source file available for {target.__name__}"
+        if full:
+            if len(lines) > FULL_READ_MAX_LINES:
+                return (
+                    f"(the file has {len(lines)} lines: reading it whole needs at "
+                    f"most {FULL_READ_MAX_LINES}; read ranges instead)"
+                )
+            return self._numbered(target, lines, 1, len(lines), grep)
         try:
             start = max(1, int(start_line))
             end = int(end_line) or start + DEFAULT_LINES - 1
@@ -458,6 +489,11 @@ class ModuleContextTools:
         end = min(end, start + MAX_LINES - 1, len(lines))
         if start > len(lines):
             return f"(the file has {len(lines)} lines: start_line={start} is out of range)"
+        return self._numbered(target, lines, start, end, grep)
+
+    @staticmethod
+    def _numbered(target: ModuleType, lines: list[str], start: int, end: int, grep: str) -> str:
+        """Formats ``lines[start..end]`` (1-based, inclusive) with line numbers."""
         kept = []
         for number in range(start, end + 1):
             line = lines[number - 1]

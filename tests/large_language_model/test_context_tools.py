@@ -115,6 +115,33 @@ def test_read_module_numbered_range(toolkit):
     assert "class Calc" not in out
 
 
+def test_outline_header_shows_size_and_smallness(toolkit, tmp_path):
+    out = toolkit.get_module_outline()
+    total = len((tmp_path / "fakepkg.py").read_text(encoding="utf-8").splitlines())
+    assert f"({total} lines" in out.splitlines()[0]
+    assert "small module" in out
+    assert "read_module(full=true)" in out
+
+
+def test_read_module_full_small_module(toolkit):
+    out = toolkit.read_module(full=True)
+    assert "def add(a, b):" in out
+    assert "class Calc:" in out  # everything, no 150-line window cut
+    assert f"of {len(toolkit._source_lines(toolkit._module))}" in out
+
+
+def test_read_module_full_refused_for_big_module(toolkit, monkeypatch):
+    monkeypatch.setattr("pynguin.large_language_model.tools.FULL_READ_MAX_LINES", 10)
+    out = toolkit.read_module(full=True)
+    assert "read ranges instead" in out
+
+
+def test_read_module_full_ignores_range(toolkit):
+    out = toolkit.read_module(start_line=13, end_line=14, full=True)
+    assert "def add(a, b):" in out
+    assert "class Calc:" in out
+
+
 def test_read_module_budget(toolkit):
     out = toolkit.read_module(start_line=1, end_line=10_000)
     body = [line for line in out.splitlines() if "|" in line and not line.startswith("#")]

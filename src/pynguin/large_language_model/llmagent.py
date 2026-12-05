@@ -53,7 +53,11 @@ from pynguin.large_language_model.prompts.testcasegenerationprompt import (
 from pynguin.large_language_model.prompts.uncoveredtargetsprompt import (
     UncoveredTargetsPrompt,
 )
-from pynguin.large_language_model.tools import TOOL_SCHEMAS, ModuleContextTools
+from pynguin.large_language_model.tools import (
+    FULL_READ_MAX_LINES,
+    TOOL_SCHEMAS,
+    ModuleContextTools,
+)
 from pynguin.large_language_model.tracing import (
     CallOutcome,
     CallPurpose,
@@ -507,11 +511,14 @@ def get_context_tool_instructions() -> str:
     }
     lines = []
     if "read_module" in names:
-        lines.append(
+        lines.extend([
             "- `read_module(start_line=N, end_line=M)` reads at most 150 numbered "
             "source lines of the module under test; target the read with the "
-            "outline's line numbers. Use it for bodies you cannot infer."
-        )
+            "outline's line numbers. Use it for bodies you cannot infer.",
+            f"- when the outline's header calls the module small (at most "
+            f"{FULL_READ_MAX_LINES} lines), read its whole source in one call with "
+            "`read_module(full=true)` instead of several ranged reads.",
+        ])
     if "get_docstrings" in names:
         lines.append(
             "- `get_docstrings(symbols=[...])` returns the docstrings of named "

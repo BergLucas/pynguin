@@ -124,24 +124,24 @@ def test_tool_budget_withdraws_tools(agent, toolkit, monkeypatch):
     assert "budget" in refusal["content"].lower() or "exhausted" in refusal["content"].lower()
 
 
-def test_repeated_call_is_not_served_twice(agent, toolkit):
+def test_repeated_calls_are_served(agent, toolkit):
+    # The model may call the same tool with the same arguments twice: both calls
+    # are served and paid out of its call budget.
     agent._client.send_turn.side_effect = [
         _assistant(tool_calls=[("read_module", {"start_line": 1})]),
         _assistant(tool_calls=[("read_module", {"start_line": 1})]),
-        _assistant(content="done"),
+        _assistant(content="```python\n# done\n```"),
     ]
     _, log = agent._run_tool_loop(_request(), toolkit, CallUsage())
-    assert toolkit.call.call_count == 1
+    assert toolkit.call.call_count == 2
     assert len(log) == 2
-    second_result = agent._client.send_turn.call_args_list[1].args[1][-1]
-    assert "already" in second_result["content"]
 
 
 def test_invalid_tool_arguments_reported(agent, toolkit):
     call = SimpleNamespace(id="c0", function=SimpleNamespace(name="read_module", arguments="{oops"))
     agent._client.send_turn.side_effect = [
         SimpleNamespace(content=None, tool_calls=[call]),
-        _assistant(content="done"),
+        _assistant(content="```python\n# done\n```"),
     ]
     _, log = agent._run_tool_loop(_request(), toolkit, CallUsage())
     toolkit.call.assert_called_once_with("read_module", None)
@@ -175,17 +175,47 @@ def test_serialize_tool_calls():
     assert json.loads(serialized[0]["function"]["arguments"]) == {"module": "m"}
 
 
+def test_announced_answer_without_code_is_nudged(agent, toolkit):
+    agent._client.send_turn.side_effect = [
+        _assistant(tool_calls=[("read_module", {})]),
+        _assistant(content="Now I have all the information needed. Let me create the test suite:"),
+        _assistant(content="```python\ndef test_f(): pass\n```"),
+    ]
+    content, log = agent._run_tool_loop(_request(), toolkit, CallUsage())
+    assert "test_f" in content
+    assert len(log) == 1
+    # The nudge went without tools.
+    nudge_turn = agent._client.send_turn.call_args_list[-1]
+    assert nudge_turn.args[0].tools is None
+    assert "code block" in nudge_turn.args[1][-1]["content"]
+
+
+def test_announced_answer_nudge_is_bounded(agent, toolkit, monkeypatch):
+    monkeypatch.setattr("pynguin.large_language_model.llmagent._MAX_EMPTY_ANSWER_NUDGES", 1)
+    agent._client.send_turn.side_effect = [
+        _assistant(tool_calls=[("read_module", {})]),
+        _assistant(content="Let me write it..."),
+        _assistant(content="Still writing..."),
+        _assistant(content="Again..."),
+    ]
+    content, _log = agent._run_tool_loop(_request(), toolkit, CallUsage())
+    # One nudge is granted; the answer after it is returned as is.
+    assert agent._client.send_turn.call_count == 3
+    assert content == "Still writing..."
+
+
 def test_serialize_tool_calls_missing_attribute():
     assert serialize_tool_calls(SimpleNamespace()) == []
 
 
 def test_minimal_prompt_declares_tool_support():
-    prompt = MinimalTestGenerationPrompt("mod", "mod.py", "tools: ...")
+    prompt = MinimalTestGenerationPrompt("mod", "mod.py", "tools: ...", "def f(x): ...")
     assert prompt.supports_context_tools
     request = prompt.render_request()
     text = request.messages[-1]["content"]
     assert "mod" in text
-    # The module's code is not in the prompt: only its name and path.
+    # The overview is in the user message, the tool instructions in the system one.
+    assert "def f(x): ..." in text
     assert "tools: ..." in request.messages[0]["content"]
 
 
@@ -243,11 +273,12 @@ def test_build_prompt_minimal_when_tools_enabled(sample_module, monkeypatch):
     prompt = LLMAgent.build_test_generation_prompt()
     assert isinstance(prompt, MinimalTestGenerationPrompt)
     text = prompt.build_prompt()
-    # The module's code is not in the prompt, only its name and path.
-    assert "def f(x):" not in text
     assert "samplemod" in text
+    # The prompt is seeded with the outline and API, but not the bodies.
+    assert "def f(x)" in text
+    assert "return x" not in text
     system = prompt.render_request().messages[0]["content"]
-    assert "get_module_outline" in system
+    assert "read_module" in system
 
 
 def test_build_prompt_full_without_tools(sample_module, monkeypatch):

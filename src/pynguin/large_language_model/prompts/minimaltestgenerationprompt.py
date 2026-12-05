@@ -11,13 +11,15 @@ from pynguin.large_language_model.request import RenderedRequest
 
 
 class MinimalTestGenerationPrompt(Prompt):
-    """Prompt for generating tests without sending the module's code.
+    """Prompt for generating tests from a seeded module overview plus tools.
 
-    The prompt names the module and the context tools only; the model pulls the
-    context it needs (outline, API, docstrings, source ranges) through tool calls
-    before writing the tests.  Requires the context tools of
+    The prompt already contains the outline (definitions with signatures and line
+    numbers) and the public API of the module under test, so the model can start
+    writing tests without spending tool calls on rediscovering what the module
+    defines.  It pulls what is still missing -- source bodies, docstrings, other
+    project modules -- through tool calls.  Requires the context tools of
     ``large_language_model.context_tools`` to be attached to the request, which the
-    LLM agent does for prompts with ``uses_context_tools`` set.
+    LLM agent does for prompts with ``supports_context_tools`` set.
     """
 
     _resource_name = "minimal_test_generation"
@@ -29,6 +31,7 @@ class MinimalTestGenerationPrompt(Prompt):
         module_name: str,
         module_path: str,
         tool_instructions: str,
+        module_context: str,
         *,
         visibility_instructions: str = "",
     ):
@@ -40,6 +43,8 @@ class MinimalTestGenerationPrompt(Prompt):
                 ``llmagent.get_importable_module_path``).
             tool_instructions: Prose describing the context tools the model may
                 call (see ``llmagent.get_context_tool_instructions``).
+            module_context: The seeded context of the module under test: its
+                outline and public API (see ``llmagent._seed_module_context``).
             visibility_instructions: Optional prose describing which members of
                 the module the generated tests may call (see
                 ``llmagent.get_visibility_instructions``).
@@ -47,6 +52,7 @@ class MinimalTestGenerationPrompt(Prompt):
         self.module_name = module_name
         self.module_path = module_path
         self.tool_instructions = tool_instructions
+        self.module_context = module_context
         self.visibility_instructions = visibility_instructions
         super().__init__()
 
@@ -55,6 +61,7 @@ class MinimalTestGenerationPrompt(Prompt):
             "module_name",
             "module_path",
             "tool_instructions",
+            "module_context",
             "visibility_instructions",
         ]
 
@@ -68,5 +75,6 @@ class MinimalTestGenerationPrompt(Prompt):
             module_name=self.module_name,
             module_path=self.module_path,
             tool_instructions=self.tool_instructions,
+            module_context=self.module_context,
             visibility_instructions=self.visibility_instructions,
         )

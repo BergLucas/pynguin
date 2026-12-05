@@ -88,6 +88,10 @@ _logger = logging.getLogger(__name__)
 # and may report concurrently, so their contributions to the shared totals are serialised.
 _STATS_LOCK = threading.Lock()
 
+# How often the tool loop re-asks, once without tools, a model that ended its
+# tool-calling exchange by announcing its answer without emitting any code.
+_MAX_EMPTY_ANSWER_NUDGES = 2
+
 
 def save_prompt_info_to_file(prompt_message: str, full_response: str):
     """Append a prompt and its response, with a timestamp, to a log file.
@@ -488,6 +492,10 @@ def context_tools_enabled() -> bool:
 def get_context_tool_instructions() -> str:
     """Describes the enabled context tools in prose for the minimal-context prompt.
 
+    The prompt already carries the module's outline and API, so the instructions
+    present the tools as the way to go deeper (bodies, docstrings) or wider (other
+    project modules).
+
     Returns:
         The instructions, or an empty string when no context tools are enabled.
     """
@@ -497,29 +505,49 @@ def get_context_tool_instructions() -> str:
         TOOL_SCHEMAS[tool]["function"]["name"]
         for tool in config.configuration.large_language_model.context_tools
     }
-    lines = [
-        "- `get_module_outline()` lists every definition of the module with its "
-        "signature and line number. Call it first."
-    ]
-    if "get_api_signatures" in names:
-        lines.append(
-            "- `get_api_signatures()` shows the public call signatures; check it "
-            "before calling a class or function."
-        )
-    if "get_docstrings" in names:
-        lines.append(
-            "- `get_docstrings(symbols=[...])` returns the docstrings of the named "
-            "symbols; use it to learn intended behaviour and exceptions."
-        )
+    lines = []
     if "read_module" in names:
         lines.append(
             "- `read_module(start_line=N, end_line=M)` reads at most 150 numbered "
-            "source lines; target the read with the outline's line numbers."
+            "source lines of the module under test; target the read with the "
+            "outline's line numbers. Use it for bodies you cannot infer."
+        )
+    if "get_docstrings" in names:
+        lines.append(
+            "- `get_docstrings(symbols=[...])` returns the docstrings of named "
+            "symbols; use it to learn intended behaviour and exceptions."
+        )
+    if "get_module_outline" in names:
+        lines.append(
+            "- `get_module_outline(module=...)` outlines ANOTHER already imported "
+            "project module, e.g. a dependency of the module under test; pass its "
+            "dotted name (the overview of the module under test is already in this "
+            "conversation, do not fetch it again)."
+        )
+    if "get_api_signatures" in names:
+        lines.append(
+            "- `get_api_signatures(module=...)` shows how to call another project "
+            "module's public classes and functions."
         )
     return (
-        "Context tools (call them with no `module` argument to query the module "
-        "under test):\n" + "\n".join(lines)
+        "Context tools (the first two query the module under test when `module` is "
+        "omitted; the last two take the dotted name of a project dependency):\n" + "\n".join(lines)
     )
+
+
+def _seed_module_context() -> str:
+    """Builds the overview of the module under test that the prompt starts from.
+
+    It reuses the context tools on the module under test: the outline (every
+    definition with signature and line number) and the public API, both served
+    from memory.
+
+    Returns:
+        The overview.
+    """
+    toolkit = ModuleContextTools.for_module_under_test()
+    parts = [part for part in (toolkit.get_module_outline(), toolkit.get_api_signatures()) if part]
+    return "\n\n".join(parts)
 
 
 def _tool_message(call_id: str, content: str) -> dict:
@@ -705,7 +733,7 @@ class LLMAgent:  # noqa: PLR0904
         toolkit = ModuleContextTools.for_module_under_test()
         return toolkit if toolkit.available else None
 
-    def _run_tool_loop(  # noqa: PLR0914
+    def _run_tool_loop(
         self,
         request: RenderedRequest,
         toolkit: ModuleContextTools,
@@ -715,7 +743,8 @@ class LLMAgent:  # noqa: PLR0904
 
         The model answers with tool calls; each call is served from what Pynguin has
         in memory (see :mod:`pynguin.large_language_model.tools`) and the result is
-        fed back, until the model answers with its test suite.  After
+        fed back, until the model answers with its test suite.  Repeated calls are
+        served like any other, simply paid out of the call budget.  After
         ``context_tools_max_calls`` tool calls, the tools are withdrawn: further
         calls are refused and the model must write its tests with the context it
         already retrieved.  The exchange is bounded by ``context_tools_max_turns``.
@@ -735,8 +764,8 @@ class LLMAgent:  # noqa: PLR0904
         messages: list[dict[str, Any]] = [dict(message) for message in request.messages]
         schemas = toolkit.schemas()
         log: list[dict] = []
-        seen_calls: set[str] = set()
         content: str | None = None
+        nudges = 0
 
         for _turn in range(max_turns):
             turn_request = dataclasses.replace(request, tools=schemas or None)
@@ -746,6 +775,25 @@ class LLMAgent:  # noqa: PLR0904
             calls = serialize_tool_calls(message)
             content = message.content or content
             if not calls:
+                if not content or "```" not in content:
+                    # Small models sometimes only announce their answer ("Now I
+                    # will write...") without emitting code: ask again, without
+                    # tools, so the turn ends with the test suite itself.
+                    if nudges >= _MAX_EMPTY_ANSWER_NUDGES:
+                        return content, log
+                    nudges += 1
+                    schemas = []
+                    messages.extend([
+                        {"role": "assistant", "content": content or ""},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Write the test suite now, entirely inside a "
+                                "single ```python code block."
+                            ),
+                        },
+                    ])
+                    continue
                 return content, log
             messages.append({
                 "role": "assistant",
@@ -763,23 +811,13 @@ class LLMAgent:  # noqa: PLR0904
                         "test suite now with what you already read."
                     )
                 else:
-                    key = f"{name}:{arguments}"
-                    if key in seen_calls:
-                        # The model does not move on: withdraw the tools so the next
-                        # turn has to answer with what it has (small models repeat
-                        # calls as long as the tools are offered).
-                        schemas = []
-                        result = (
-                            "(you already made this exact call: use what you read "
-                            "and write the test suite)"
-                        )
-                    else:
-                        seen_calls.add(key)
-                        try:
-                            parsed = json.loads(arguments or "{}")
-                        except json.JSONDecodeError:
-                            parsed = None
-                        result = toolkit.call(name, parsed)
+                    # Repeated calls are allowed: the model pays for them out of
+                    # its ``context_tools_max_calls`` budget, nothing else.
+                    try:
+                        parsed = json.loads(arguments or "{}")
+                    except json.JSONDecodeError:
+                        parsed = None
+                    result = toolkit.call(name, parsed)
                 log.append({
                     "name": name,
                     "arguments": arguments,
@@ -1067,8 +1105,10 @@ class LLMAgent:  # noqa: PLR0904
         """Builds the prompt asking for tests for the whole module under test.
 
         With ``large_language_model.minimal_context_prompt`` and enabled context
-        tools, the prompt omits the module's code: the model retrieves what it
-        needs through the tools (see :mod:`pynguin.large_language_model.tools`).
+        tools, the prompt seeds the model with the module's outline and public API
+        (not its bodies) and lets it pull the rest -- source bodies, docstrings,
+        other project modules -- through the tools (see
+        :mod:`pynguin.large_language_model.tools`).
 
         Returns:
             The prompt.
@@ -1080,6 +1120,7 @@ class LLMAgent:  # noqa: PLR0904
                 config.configuration.module_name,
                 get_importable_module_path(module_path),
                 get_context_tool_instructions(),
+                _seed_module_context(),
                 visibility_instructions=get_visibility_instructions(),
             )
         module_code = get_module_context()

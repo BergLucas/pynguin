@@ -146,6 +146,7 @@ class Prompt(abc.ABC):
             max_tokens=self._config.max_tokens,
             stop=self._config.stop,
             enable_thinking=llm_config.enable_thinking,
+            reasoning_effort=llm_config.reasoning_effort,
         )
 
     def render_request(self) -> RenderedRequest:

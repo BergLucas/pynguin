@@ -44,6 +44,11 @@ class RenderedRequest:
     request without tools. Requests with tools are not response-cached: their
     exchange depends on the tool results the endpoint's model reacts to."""
 
+    reasoning_effort: str = ""
+    """The OpenAI-compatible ``reasoning_effort`` parameter to send with the request
+    (see ``LLMConfiguration.reasoning_effort``); empty omits it. This is the way to
+    disable reasoning on Ollama, which ignores ``enable_thinking``."""
+
     def cache_key(self) -> str:
         """Computes a stable SHA-256 hash key of the request for caching.
 
@@ -58,6 +63,7 @@ class RenderedRequest:
             "stop": self.stop,
             "enable_thinking": self.enable_thinking,
             "tools": self.tools,
+            "reasoning_effort": self.reasoning_effort,
         }
         serialized = json.dumps(data, sort_keys=True)
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()

@@ -1441,7 +1441,18 @@ class LLMConfiguration:
     spend the bulk of their tokens on a discarded reasoning trace, driving up latency
     until requests exceed ``request_timeout``.  Set to ``None`` to omit the field
     entirely and leave the provider's default behaviour unchanged, e.g. for a
-    non-reasoning model or a provider that rejects unknown ``extra_body`` keys."""
+    non-reasoning model or a provider that rejects unknown ``extra_body`` keys.
+    Note that Ollama ignores ``chat_template_kwargs``; use ``reasoning_effort``
+    instead when querying an Ollama endpoint."""
+
+    reasoning_effort: str = ""
+    """The OpenAI-compatible ``reasoning_effort`` parameter sent with every request
+    when non-empty (``"none"``, ``"minimal"``, ``"low"``, ``"medium"`` or
+    ``"high"``, depending on the endpoint).  This is the way to turn reasoning off
+    on Ollama, which ignores ``enable_thinking``: set it to ``"none"`` for a
+    reasoning model served by Ollama (e.g. qwen3.5), or reasoning tokens dominate
+    the latency of every request.  ``"none"`` keeps tool calling working.  Leave
+    empty to omit the field, e.g. for providers that reject unknown parameters."""
 
     temperature: float = 0.0
     """The sampling temperature of every LLM request built from a prompt template.

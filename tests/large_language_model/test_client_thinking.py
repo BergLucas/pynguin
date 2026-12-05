@@ -92,3 +92,49 @@ def test_enable_thinking_true_sets_extra_body(monkeypatch):
     assert create.call_args.kwargs["extra_body"] == {
         "chat_template_kwargs": {"enable_thinking": True}
     }
+
+
+def test_reasoning_effort_empty_omits_parameter(monkeypatch):
+    client = _make_client(monkeypatch)
+    create = MagicMock(return_value=_make_response("```python\nx = 1\n```"))
+    client._client.chat.completions.create = create
+
+    client.send(_request(enable_thinking=None))
+
+    assert "reasoning_effort" not in create.call_args.kwargs
+
+
+def test_reasoning_effort_is_passed_through(monkeypatch):
+    client = _make_client(monkeypatch)
+    create = MagicMock(return_value=_make_response("```python\nx = 1\n```"))
+    client._client.chat.completions.create = create
+
+    request = RenderedRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        model="test-model",
+        temperature=0.5,
+        enable_thinking=None,
+        reasoning_effort="none",
+    )
+    client.send(request)
+
+    assert create.call_args.kwargs["reasoning_effort"] == "none"
+
+
+def test_reasoning_effort_reaches_turn_requests(monkeypatch):
+    """The tool-calling turns carry the parameter too (they reuse the request)."""
+    client = _make_client(monkeypatch)
+    create = MagicMock(return_value=_make_response("done"))
+    client._client.chat.completions.create = create
+
+    request = RenderedRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        model="test-model",
+        temperature=0.5,
+        reasoning_effort="none",
+        tools=[{"type": "function", "function": {"name": "t"}}],
+    )
+    client.send_turn(request, [{"role": "user", "content": "hi"}])
+
+    assert create.call_args.kwargs["reasoning_effort"] == "none"
+    assert create.call_args.kwargs["tools"] == request.tools

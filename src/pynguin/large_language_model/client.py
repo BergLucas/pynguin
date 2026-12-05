@@ -509,6 +509,8 @@ class OpenAIClient(LLMClient):
             kwargs["seed"] = seed
         if timeout is not None:
             kwargs["timeout"] = timeout
+        if request.reasoning_effort:
+            kwargs["reasoning_effort"] = request.reasoning_effort
         if request.enable_thinking is not None:
             kwargs["extra_body"] = {
                 "chat_template_kwargs": {"enable_thinking": request.enable_thinking}

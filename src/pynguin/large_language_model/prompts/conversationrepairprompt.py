@@ -43,6 +43,11 @@ class ConversationRepairPrompt(Prompt):
         self.previous_prompt = previous_prompt
         self.previous_response = previous_response
         self.error_message = error_message
+        # The repair continues the original conversation, so it may continue to use
+        # the context tools when the repaired prompt supported them.
+        self.supports_context_tools = bool(
+            getattr(previous_prompt, "supports_context_tools", False)
+        )
         super().__init__()
 
     def _template_vars(self) -> list[str]:

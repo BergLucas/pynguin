@@ -39,6 +39,11 @@ class RenderedRequest:
     ``None`` omits the field from the request entirely, leaving the provider's
     default behaviour unchanged."""
 
+    tools: list[dict] | None = None
+    """The tools the model may call, in OpenAI function-calling format; None for a
+    request without tools. Requests with tools are not response-cached: their
+    exchange depends on the tool results the endpoint's model reacts to."""
+
     def cache_key(self) -> str:
         """Computes a stable SHA-256 hash key of the request for caching.
 
@@ -52,6 +57,7 @@ class RenderedRequest:
             "max_tokens": self.max_tokens,
             "stop": self.stop,
             "enable_thinking": self.enable_thinking,
+            "tools": self.tools,
         }
         serialized = json.dumps(data, sort_keys=True)
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()

@@ -120,6 +120,9 @@ class LLMCallRecord:
     context_chars: int | None = None
     """The size, in characters, of the module context in the prompt; None if the
     prompt includes no module context (e.g. a repair call)."""
+    tool_calls: list[dict[str, Any]] | None = None
+    """The context-tool calls of this logical call (name, arguments, result size);
+    None when the exchange used no tools."""
 
     def to_json(self) -> str:
         """Serialises the record as a single JSON line.

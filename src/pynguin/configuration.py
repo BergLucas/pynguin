@@ -301,6 +301,31 @@ class ContextRepresentation(str, enum.Enum):
     available, otherwise one generated from the module's source."""
 
 
+class ContextTool(str, enum.Enum):
+    """The context-retrieval tools an LLM may call during test generation.
+
+    The tools read what Pynguin already has in memory (the imported module under
+    test); source files are only read from disk when a tool needs source lines and
+    are cached after the first read.  They are unavailable when the module under
+    test could not be imported.
+    """
+
+    OUTLINE = "OUTLINE"
+    """``get_module_outline``: one line per module-level and class-level definition,
+    with its signature and line number, without bodies."""
+
+    API = "API"
+    """``get_api_signatures``: the call signatures of the module's public API, taken
+    from the imported module's objects."""
+
+    DOCSTRING = "DOCSTRING"
+    """``get_docstrings``: the docstrings of named symbols, taken from the imported
+    module's objects."""
+
+    SOURCE = "SOURCE"
+    """``read_module``: a filtered, numbered range of the module's source lines."""
+
+
 class StatisticsBackend(str, enum.Enum):
     """The different available statistics backends to write statistics."""
 
@@ -1365,6 +1390,35 @@ class LLMConfiguration:
     source code, ``SIGNATURES`` only the signatures and first docstring lines, and
     ``STUB`` a ``.pyi``-style stub.  If the source cannot be read, signatures taken
     from the imported module are sent instead."""
+
+    context_tools: list[ContextTool] = dataclasses.field(default_factory=list)
+    """The context-retrieval tools the LLM may call while generating tests (empty
+    disables them).  Instead of putting the whole module into the prompt, the model
+    can pull what it needs: ``OUTLINE`` (symbol summary with line numbers), ``API``
+    (public call signatures), ``DOCSTRING`` (docstrings of symbols) and ``SOURCE``
+    (ranged reads of the source).  The tools serve what Pynguin already has in
+    memory (the imported module); source files are read from disk at most once per
+    run and cached.  Requires an OpenAI-compatible endpoint that supports
+    tool calling, e.g. Ollama.  See ``minimal_context_prompt``."""
+
+    context_tools_max_calls: int = 6
+    """The maximum number of tool calls a single generation query may make.  Once
+    the budget is spent, the tools are withdrawn from the conversation and the model
+    must write its tests with the context it already retrieved.  Set to <= 0 to let
+    the model decide (bounded by ``context_tools_max_turns``)."""
+
+    context_tools_max_turns: int = 8
+    """The maximum number of assistant turns of one tool-calling exchange, counting
+    the final answer.  Bounds the loop independently of the tool-call budget."""
+
+    minimal_context_prompt: bool = False
+    """Whether the module-level generation prompt sends the module's code.  With
+    ``False`` (default) the prompt embeds the module context as usual (see
+    ``context_representation``).  With ``True`` the prompt is minimal: it names the
+    module and its importable path only, and tells the model to retrieve what it
+    needs through the context tools (``context_tools``).  A model that needs no
+    extra context gets a small prompt; one that does pulls precisely what it wants.
+    Has no effect when no context tools are enabled."""
 
     max_retries: int = 8
     """The maximum number of retries for LLM requests."""

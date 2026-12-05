@@ -198,6 +198,30 @@ class LLMClient(abc.ABC):
             The LLM response content or None on failure.
         """
 
+    def send_turn(
+        self,
+        request: RenderedRequest,
+        messages: list[dict],
+        usage: CallUsage | None = None,
+        timeout: float | None = None,
+    ) -> Any | None:
+        """Sends one turn of a tool-calling conversation.
+
+        Args:
+            request: The request whose model and sampling settings to use.
+            messages: The conversation so far, in chat-completions format.
+            usage: Optional per-call usage that the client fills in.
+            timeout: Per-attempt timeout in seconds overriding the configured
+                ``request_timeout``; *None* uses the configured value.
+
+        Returns:
+            The assistant message (content and/or tool calls), or None on failure.
+
+        Raises:
+            NotImplementedError: If the client cannot do tool calling.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support tool calling.")
+
     async def send_async(
         self,
         request: RenderedRequest,
@@ -508,14 +532,18 @@ class OpenAIClient(LLMClient):
         response: Any,
         elapsed: float,
         call_usage: CallUsage | None = None,
-    ) -> str | None:
+        *,
+        cache: bool = True,
+        return_message: bool = False,
+    ) -> Any:
         usage = getattr(response, "usage", None)
         prompt_tokens = (getattr(usage, "prompt_tokens", 0) or 0) if usage is not None else 0
         completion_tokens = (
             (getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
         )
 
-        content = response.choices[0].message.content
+        message = response.choices[0].message
+        content = message.content
 
         has_no_code = False
         if content:
@@ -536,10 +564,10 @@ class OpenAIClient(LLMClient):
         cache_enabled = getattr(
             config.configuration.large_language_model, "enable_response_caching", False
         )
-        if cache_enabled and content is not None:
+        if cache and cache_enabled and content is not None:
             self._cache.set(request, content)
 
-        return content
+        return message if return_message else content
 
     def _handle_retry_error(
         self,
@@ -604,7 +632,7 @@ class OpenAIClient(LLMClient):
             usage.retries += 1
         return wait
 
-    def send(  # noqa: C901
+    def send(
         self,
         request: RenderedRequest,
         timeout: float | None = None,
@@ -621,13 +649,72 @@ class OpenAIClient(LLMClient):
         Returns:
             The response string, or None if failed.
         """
+        return self._send_impl(request, timeout=timeout, usage=usage)
+
+    def send_turn(
+        self,
+        request: RenderedRequest,
+        messages: list[dict],
+        usage: CallUsage | None = None,
+        timeout: float | None = None,
+    ) -> Any | None:
+        """Sends one turn of a tool-calling conversation.
+
+        Args:
+            request: The request whose model and sampling settings to use; its
+                ``tools`` are sent with the turn.
+            messages: The conversation so far, in chat-completions format.
+            usage: Optional per-call usage that the client fills in.
+            timeout: Per-attempt timeout in seconds overriding the configured
+                ``request_timeout``; *None* uses the configured value.
+
+        Returns:
+            The assistant message (content and/or tool calls), or None on failure.
+        """
+        return self._send_impl(
+            request,
+            timeout=timeout,
+            usage=usage,
+            messages=messages,
+            return_message=True,
+        )
+
+    def _send_impl(  # noqa: C901
+        self,
+        request: RenderedRequest,
+        *,
+        timeout: float | None = None,
+        usage: CallUsage | None = None,
+        messages: list[dict] | None = None,
+        return_message: bool = False,
+    ) -> Any:
+        """Sends a request, optionally as one turn of a tool-calling conversation.
+
+        Args:
+            request: The RenderedRequest payload (model and sampling settings).
+            timeout: Per-attempt timeout override.
+            usage: Optional per-call usage that the client fills in.
+            messages: The conversation of a tool-calling turn; None sends the
+                request's own messages, which may then be response-cached.
+            return_message: Whether to return the assistant message (with its tool
+                calls) instead of only its text content.
+
+        Returns:
+            The response content, or the assistant message with ``return_message``,
+            or None if failed.
+        """
+        cached_only = messages is None
         with self._lock:
             self._logical_queries += 1
 
         if self._is_cancelled:
             return None
 
-        if getattr(config.configuration.large_language_model, "enable_response_caching", False):
+        if (
+            cached_only
+            and request.tools is None
+            and getattr(config.configuration.large_language_model, "enable_response_caching", False)
+        ):
             cached = self._cache.get(request)
             if cached is not None:
                 with self._lock:
@@ -655,11 +742,23 @@ class OpenAIClient(LLMClient):
             start_time = time.perf_counter()
             try:
                 kwargs = self._build_request_kwargs(request, temperature, timeout, seed)
+                if messages is not None:
+                    kwargs["messages"] = messages
+                if request.tools:
+                    kwargs["tools"] = request.tools
+                    kwargs["tool_choice"] = "auto"
                 with self._lock:
                     self._endpoint_requests += 1
                 response = self._client.chat.completions.create(**kwargs)
                 elapsed = time.perf_counter() - start_time
-                return self._record_response(request, response, elapsed, usage)
+                return self._record_response(
+                    request,
+                    response,
+                    elapsed,
+                    usage,
+                    cache=cached_only,
+                    return_message=return_message,
+                )
             except Exception as exc:  # noqa: BLE001
                 if self._is_cancelled:
                     return None

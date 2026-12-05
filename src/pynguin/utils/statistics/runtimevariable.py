@@ -433,6 +433,9 @@ class RuntimeVariable(str, enum.Enum):
     # Number of LLM calls asking the LLM to repair one of its responses during the search
     LLMRepairCalls = "LLMRepairCalls"
 
+    # Context-tool calls the LLM made through the context tools (see context_tools)
+    LLMContextToolCalls = "LLMContextToolCalls"
+
     # Total of LLM test cases tha are merged into the population
     TotalLTCs = "TotalLTCs"
 

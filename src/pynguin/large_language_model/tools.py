@@ -1,0 +1,514 @@
+# This file is part of Pynguin.
+#
+# SPDX-FileCopyrightText: 2019–2026 Pynguin Contributors
+#
+# SPDX-License-Identifier: MIT
+#
+"""Context-retrieval tools the LLM can call while generating tests.
+
+Instead of embedding the module under test in every prompt, the model can pull
+the context it needs itself, like the POC in ``mcptest/agent.py``: an outline of
+the module, the call signatures of its public API, the docstrings of its symbols,
+and ranged reads of its source.
+
+Everything the tools answer comes from what Pynguin already has in memory: the
+module objects of :data:`sys.modules` (Pynguin imported them when it built the
+test cluster).  A tool never imports anything.  Source *files* are read from disk
+only when a tool actually needs source lines, at most once per file, and only for
+modules Pynguin managed to import.  When the module under test is not in memory,
+no file is read at all and the tools report that they have no context.
+
+Like the POC, the tools are deliberately limited: module names are validated,
+only project code (the module under test and already-imported modules whose file
+lies under the project path) can be inspected, a read returns at most
+:data:`MAX_LINES` numbered lines, and every line is truncated to
+:data:`MAX_LINE_LEN` characters.
+"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import logging
+import re
+import sys
+import threading
+from typing import TYPE_CHECKING, Any
+
+import pynguin.configuration as config
+from pynguin.refinement.api_signatures import describe_module_api
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+    from types import ModuleType
+
+_logger = logging.getLogger(__name__)
+
+#: Lines a ``read_module`` call returns by default when no range is given.
+DEFAULT_LINES = 80
+#: Maximum number of lines a single ``read_module`` call returns.
+MAX_LINES = 150
+#: Each returned line is truncated to this many characters.
+MAX_LINE_LEN = 400
+#: Maximum number of symbols a single ``get_docstrings`` call resolves.
+MAX_DOCSTRING_SYMBOLS = 12
+
+_MODULE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+_SYMBOL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+
+#: Error an out-of-scope or unavailable query answers with, so the model can move on.
+NO_CONTEXT = (
+    "No context available: this module was not imported by Pynguin, so it is not "
+    "accessible to the context tools."
+)
+
+
+def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    """Builds an OpenAI function-calling schema for one context tool.
+
+    Args:
+        name: The tool name.
+        description: What the model sees as the tool's purpose.
+        properties: The JSON-schema of the tool's properties.
+        required: Names of the required properties.
+
+    Returns:
+        The tool schema in OpenAI chat-completions format.
+    """
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        },
+    }
+
+
+_MODULE_ARG = {
+    "type": "string",
+    "description": (
+        "Dotted name of a module of the project under test, e.g. 'mathutils'. "
+        "Omit it for the module under test itself."
+    ),
+}
+
+
+TOOL_SCHEMAS: dict[config.ContextTool, dict] = {
+    config.ContextTool.OUTLINE: _tool(
+        "get_module_outline",
+        "List the classes, functions and methods of a project module with their "
+        "signature and line number, without their bodies. Use it to find out what a "
+        "module defines and which source lines to read.",
+        {"module": _MODULE_ARG},
+        [],
+    ),
+    config.ContextTool.API: _tool(
+        "get_api_signatures",
+        "Show how to call the public classes and functions of a project module: "
+        "constructor and function signatures with their annotations. Use it before "
+        "writing calls so that arguments match the real API.",
+        {"module": _MODULE_ARG},
+        [],
+    ),
+    config.ContextTool.DOCSTRING: _tool(
+        "get_docstrings",
+        "Return the docstrings of symbols of a project module (the module itself, a "
+        "function name, or 'Class.method'). Use it to learn intended behaviour, "
+        "arguments and exceptions of specific symbols.",
+        {
+            "module": _MODULE_ARG,
+            "symbols": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Names of the symbols, e.g. ['module', 'moving_average', "
+                    "'Statistics.mean']; use 'module' for the module docstring."
+                ),
+            },
+        },
+        ["symbols"],
+    ),
+    config.ContextTool.SOURCE: _tool(
+        "read_module",
+        "Read numbered lines from the source file of a project module. Returns at "
+        f"most {MAX_LINES} lines per call; lines longer than {MAX_LINE_LEN} characters "
+        "are truncated. Use the outline's line numbers to target the read, or grep.",
+        {
+            "module": _MODULE_ARG,
+            "start_line": {
+                "type": "integer",
+                "description": "First line to read, 1-based (default: 1).",
+            },
+            "end_line": {
+                "type": "integer",
+                "description": (
+                    f"Last line to read (default: {DEFAULT_LINES} lines from "
+                    "start_line, never more than "
+                    f"{MAX_LINES})."
+                ),
+            },
+            "grep": {
+                "type": "string",
+                "description": "Only keep lines containing this case-insensitive text.",
+            },
+        },
+        [],
+    ),
+}
+
+
+def _signature_of(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """Renders a compact signature line for a parsed function definition.
+
+    Args:
+        node: The function or method node.
+
+    Returns:
+        One line like ``def name(a, b: int) -> str``.
+    """
+    parts: list[str] = []
+    prefix: list[str] = []
+    if node.args.posonlyargs:
+        prefix.append("/")
+    if node.args.vararg:
+        parts.append("*" + node.args.vararg.arg)
+    elif node.args.kwonlyargs:
+        parts.append("*")
+    for arg in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]:
+        if arg.annotation is not None:
+            with contextlib.suppress(Exception):
+                parts.append(f"{arg.arg}: {ast.unparse(arg.annotation)}")
+                continue
+        parts.append(arg.arg)
+    if node.args.kwarg:
+        parts.append("**" + node.args.kwarg.arg)
+    if prefix:
+        parts.insert(len(node.args.posonlyargs), "/")
+    returns = ""
+    if node.returns is not None:
+        with contextlib.suppress(Exception):
+            returns = f" -> {ast.unparse(node.returns)}"
+    kind = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    return f"{kind} {node.name}({', '.join(parts)}){returns}"
+
+
+class ModuleContextTools:
+    """Serves the context tools from the modules Pynguin already imported.
+
+    The toolkit is built once per generation query.  It resolves module names
+    against :data:`sys.modules` only; source files of already-imported project
+    modules are read lazily and cached.
+    """
+
+    def __init__(self, module_under_test: ModuleType | None) -> None:
+        """Creates the toolkit.
+
+        Args:
+            module_under_test: The imported module under test, or None when Pynguin
+                could not import it (then the tools answer without context).
+        """
+        self._module = module_under_test
+        self._lock = threading.Lock()
+        self._sources: dict[Path, list[str]] = {}
+        self._calls = 0
+
+    @classmethod
+    def for_module_under_test(cls) -> ModuleContextTools:
+        """Builds the toolkit for the configured module under test.
+
+        Returns:
+            The toolkit; its tools report that no context is available when the
+            module under test is not in :data:`sys.modules`.
+        """
+        name = config.configuration.module_name
+        module = sys.modules.get(name)
+        if module is None:
+            # ``import_module`` supports aliases; mirror their canonical name here
+            # without importing anything.
+            with contextlib.suppress(Exception, ValueError):
+                from pynguin.utils.naming import canonical_module_name  # noqa: PLC0415
+
+                module = sys.modules.get(canonical_module_name(name))
+        return cls(module)
+
+    @property
+    def available(self) -> bool:
+        """Whether at least the module under test can be inspected."""
+        return self._module is not None
+
+    @property
+    def calls(self) -> int:
+        """How many tool calls this toolkit served."""
+        return self._calls
+
+    # ------------------------------------------------------------------
+    # Name resolution (memory only, no imports)
+    # ------------------------------------------------------------------
+
+    def _resolve(self, module: str | None) -> ModuleType | None:
+        """Resolves a module name to an already-imported project module.
+
+        Args:
+            module: The dotted module name, or None for the module under test.
+
+        Returns:
+            The module, or None if it is not accessible (not imported, or not
+            project code).
+        """
+        if module is None or module in {"", self._module_name()}:
+            return self._module
+        if not _MODULE_NAME_RE.fullmatch(module):
+            return None
+        candidate = sys.modules.get(module)
+        if candidate is None:
+            return None
+        # Only project code: a module whose file lies under the project path.
+        return candidate if self._is_project_module(candidate) else None
+
+    def _module_name(self) -> str:
+        return self._module.__name__ if self._module is not None else ""
+
+    @staticmethod
+    def _is_project_module(module: ModuleType) -> bool:
+        file_name = getattr(module, "__file__", None)
+        project = config.configuration.project_path
+        if not file_name or not project:
+            return False
+        from pathlib import Path  # noqa: PLC0415
+
+        with contextlib.suppress(Exception):
+            return Path(file_name).resolve().is_relative_to(Path(project).resolve())
+        return False
+
+    # ------------------------------------------------------------------
+    # Source access (lazy, cached, project files only)
+    # ------------------------------------------------------------------
+
+    def _source_file(self, module: ModuleType) -> Path | None:
+        from pathlib import Path  # noqa: PLC0415
+
+        file_name = getattr(module, "__file__", None)
+        if not file_name:
+            return None
+        path = Path(file_name)
+        if path.suffix != ".py" or not path.is_file():
+            return None
+        if module is not self._module and not self._is_project_module(module):
+            return None
+        return path.resolve()
+
+    def _source_lines(self, module: ModuleType) -> list[str] | None:
+        """Returns the module's source lines, reading the file at most once."""
+        path = self._source_file(module)
+        if path is None:
+            return None
+        with self._lock:
+            lines = self._sources.get(path)
+            if lines is None:
+                try:
+                    lines = path.read_text(encoding="utf-8").splitlines()
+                except (OSError, UnicodeDecodeError):
+                    _logger.debug("Could not read source file %s", path, exc_info=True)
+                    return None
+                self._sources[path] = lines
+            return lines
+
+    # ------------------------------------------------------------------
+    # The tools
+    # ------------------------------------------------------------------
+
+    def get_module_outline(self, module: str | None = None) -> str:
+        """Lists the definitions of a module with signatures and line numbers.
+
+        Args:
+            module: The module name; None for the module under test.
+
+        Returns:
+            The outline, or a notice that no context is available.
+        """
+        target = self._resolve(module)
+        if target is None:
+            return NO_CONTEXT
+        lines = self._source_lines(target)
+        if lines is None:
+            # No readable source: fall back to what is in memory.
+            return self.get_api_signatures(module)
+        try:
+            tree = ast.parse("\n".join(lines))
+        except SyntaxError:
+            return self.get_api_signatures(module)
+        out: list[str] = []
+        for node in tree.body:
+            self._outline_node(node, out)
+        if not out:
+            return f"# {target.__name__}: no top-level definitions"
+        return f"# outline of {target.__name__} ({len(lines)} lines)\n" + "\n".join(out)
+
+    def _outline_node(self, node: ast.stmt, out: list[str], indent: str = "") -> None:
+        if isinstance(node, ast.ClassDef):
+            out.append(f"line {node.lineno:4d} | {indent}class {node.name}")
+            for child in node.body:
+                self._outline_node(child, out, indent + "  ")
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            out.append(f"line {node.lineno:4d} | {indent}{_signature_of(node)}")
+        elif isinstance(node, ast.Assign | ast.AnnAssign):
+            with contextlib.suppress(Exception):
+                out.append(f"line {node.lineno:4d} | {indent}{ast.unparse(node)[:100]}")
+
+    def get_api_signatures(self, module: str | None = None) -> str:
+        """Shows how to call the public API of a module, from its objects in memory.
+
+        Args:
+            module: The module name; None for the module under test.
+
+        Returns:
+            The API summary, or a notice that no context is available.
+        """
+        target = self._resolve(module)
+        if target is None:
+            return NO_CONTEXT
+        summary = describe_module_api(target)
+        if not summary:
+            return f"# {target.__name__}: no public classes or functions"
+        return summary
+
+    def get_docstrings(self, symbols: list[str], module: str | None = None) -> str:
+        """Returns the docstrings of symbols of a module, from its objects in memory.
+
+        Args:
+            symbols: The dotted symbol names; ``module`` selects the module's own
+                docstring.
+            module: The module name; None for the module under test.
+
+        Returns:
+            The docstrings, or a notice that no context is available.
+        """
+        target = self._resolve(module)
+        if target is None:
+            return NO_CONTEXT
+        import inspect  # noqa: PLC0415
+
+        out: list[str] = []
+        for symbol in list(symbols)[:MAX_DOCSTRING_SYMBOLS]:
+            if not isinstance(symbol, str) or not _SYMBOL_RE.fullmatch(symbol):
+                out.append(f"{symbol!r}: invalid symbol name")
+                continue
+            obj = self._resolve_symbol(target, symbol)
+            if obj is None:
+                out.append(f"{symbol}: not found in {target.__name__}")
+                continue
+            doc = inspect.getdoc(obj)
+            out.append(f"{symbol}:\n{doc}" if doc else f"{symbol}: (no docstring)")
+        if not symbols:
+            return "get_docstrings: pass at least one symbol name"
+        return "\n\n".join(out)
+
+    @staticmethod
+    def _resolve_symbol(module: ModuleType, symbol: str) -> Any | None:
+        """Resolves a dotted symbol through ``vars()`` only.
+
+        ``vars()`` is used instead of ``getattr`` so that a module-level
+        ``__getattr__`` never runs module code while the tracer is inactive.
+        """
+        if symbol == "module":
+            return module
+        import types  # noqa: PLC0415
+
+        obj: Any = module
+        for part in symbol.split("."):
+            if not isinstance(obj, types.ModuleType | type):
+                return None
+            namespace = vars(obj)
+            if part not in namespace:
+                return None
+            obj = namespace[part]
+        return obj
+
+    def read_module(
+        self,
+        module: str | None = None,
+        start_line: int = 1,
+        end_line: int = 0,
+        grep: str = "",
+    ) -> str:
+        """Reads numbered lines from a project module's source file.
+
+        Args:
+            module: The module name; None for the module under test.
+            start_line: First line to read, 1-based.
+            end_line: Last line to read; 0 selects :data:`DEFAULT_LINES` lines.
+            grep: Only keep lines containing this text (case-insensitive).
+
+        Returns:
+            The numbered lines, or a notice about the invalid or empty range.
+        """
+        target = self._resolve(module)
+        if target is None:
+            return NO_CONTEXT
+        lines = self._source_lines(target)
+        if lines is None:
+            return f"read_module: no source file available for {target.__name__}"
+        try:
+            start = max(1, int(start_line))
+            end = int(end_line) or start + DEFAULT_LINES - 1
+        except (TypeError, ValueError):
+            return "error: start_line and end_line must be integers"
+        end = min(end, start + MAX_LINES - 1, len(lines))
+        if start > len(lines):
+            return f"(the file has {len(lines)} lines: start_line={start} is out of range)"
+        kept = []
+        for number in range(start, end + 1):
+            line = lines[number - 1]
+            if grep and grep.lower() not in line.lower():
+                continue
+            kept.append(f"{number:4d} | {line[:MAX_LINE_LEN]}")
+        if not kept:
+            return f"(no line between {start} and {end} contains {grep!r})"
+        return f"# {target.__name__}, lines {start}-{end} of {len(lines)}\n" + "\n".join(kept)
+
+    # ------------------------------------------------------------------
+    # Dispatch
+    # ------------------------------------------------------------------
+
+    def schemas(self) -> list[dict]:
+        """Returns the OpenAI tool schemas of the configured context tools.
+
+        Returns:
+            The list of schemas, empty when no context tool is configured.
+        """
+        llm_config = config.configuration.large_language_model
+        return [TOOL_SCHEMAS[tool] for tool in llm_config.context_tools]
+
+    def call(self, name: str, arguments: dict) -> str:
+        """Executes one tool call and returns its result for the model.
+
+        Args:
+            name: The tool name.
+            arguments: The JSON-decoded arguments from the model.
+
+        Returns:
+            The tool result; errors are described to the model instead of raised.
+        """
+        self._calls += 1
+        handlers: dict[str, Callable[..., str]] = {
+            "get_module_outline": self.get_module_outline,
+            "get_api_signatures": self.get_api_signatures,
+            "get_docstrings": self.get_docstrings,
+            "read_module": self.read_module,
+        }
+        enabled = {
+            TOOL_SCHEMAS[tool]["function"]["name"]
+            for tool in config.configuration.large_language_model.context_tools
+        }
+        handler = handlers.get(name)
+        if handler is None or name not in enabled:
+            return f"error: unknown tool {name!r}"
+        if not isinstance(arguments, dict):
+            return "error: tool arguments must be a JSON object"
+        try:
+            return handler(**arguments)
+        except Exception as error:  # noqa: BLE001
+            # The model sees the error and can correct its arguments.
+            return f"error: {error}"

@@ -8,15 +8,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import dataclasses
 import datetime
 import inspect
+import json
 import logging
 import threading
 import time
 from itertools import starmap
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 with contextlib.suppress(ImportError):
     import openai  # noqa: F401
@@ -40,6 +43,9 @@ from pynguin.large_language_model.prompts.assertiongenerationprompt import (
 )
 from pynguin.large_language_model.prompts.constantpoolprompt import ConstantPoolPrompt
 from pynguin.large_language_model.prompts.localsearchprompt import LocalSearchPrompt
+from pynguin.large_language_model.prompts.minimaltestgenerationprompt import (
+    MinimalTestGenerationPrompt,
+)
 from pynguin.large_language_model.prompts.objectpoolprompt import ObjectPoolPrompt
 from pynguin.large_language_model.prompts.testcasegenerationprompt import (
     TestCaseGenerationPrompt,
@@ -47,11 +53,13 @@ from pynguin.large_language_model.prompts.testcasegenerationprompt import (
 from pynguin.large_language_model.prompts.uncoveredtargetsprompt import (
     UncoveredTargetsPrompt,
 )
+from pynguin.large_language_model.tools import TOOL_SCHEMAS, ModuleContextTools
 from pynguin.large_language_model.tracing import (
     CallOutcome,
     CallPurpose,
     CallUsage,
     LLMCallRecord,
+    count,
     track_context_chars,
     track_outcome,
     write_record,
@@ -465,6 +473,76 @@ def _finish_record(
     track_outcome(record.outcome)
 
 
+def context_tools_enabled() -> bool:
+    """Whether context tools are configured and the module under test is in memory.
+
+    Returns:
+        True if the tools can serve context, i.e. ``context_tools`` is non-empty and
+        Pynguin imported the module under test (the tools never import anything).
+    """
+    if not config.configuration.large_language_model.context_tools:
+        return False
+    return ModuleContextTools.for_module_under_test().available
+
+
+def get_context_tool_instructions() -> str:
+    """Describes the enabled context tools in prose for the minimal-context prompt.
+
+    Returns:
+        The instructions, or an empty string when no context tools are enabled.
+    """
+    if not context_tools_enabled():
+        return ""
+    names = {
+        TOOL_SCHEMAS[tool]["function"]["name"]
+        for tool in config.configuration.large_language_model.context_tools
+    }
+    lines = [
+        "- `get_module_outline()` lists every definition of the module with its "
+        "signature and line number. Call it first."
+    ]
+    if "get_api_signatures" in names:
+        lines.append(
+            "- `get_api_signatures()` shows the public call signatures; check it "
+            "before calling a class or function."
+        )
+    if "get_docstrings" in names:
+        lines.append(
+            "- `get_docstrings(symbols=[...])` returns the docstrings of the named "
+            "symbols; use it to learn intended behaviour and exceptions."
+        )
+    if "read_module" in names:
+        lines.append(
+            "- `read_module(start_line=N, end_line=M)` reads at most 150 numbered "
+            "source lines; target the read with the outline's line numbers."
+        )
+    return (
+        "Context tools (call them with no `module` argument to query the module "
+        "under test):\n" + "\n".join(lines)
+    )
+
+
+def _tool_message(call_id: str, content: str) -> dict:
+    """Builds the chat message that returns a tool result to the model."""
+    return {"role": "tool", "tool_call_id": call_id, "content": content}
+
+
+def serialize_tool_calls(message: object) -> list[dict]:
+    """Converts the tool calls of an assistant message into chat-format dicts."""
+    calls = getattr(message, "tool_calls", None) or []
+    return [
+        {
+            "id": call.id,
+            "type": "function",
+            "function": {
+                "name": call.function.name,
+                "arguments": call.function.arguments,
+            },
+        }
+        for call in calls
+    ]
+
+
 class LLMAgent:  # noqa: PLR0904
     """A class to interact with OpenAI's language model for generating unit tests."""
 
@@ -610,6 +688,113 @@ class LLMAgent:  # noqa: PLR0904
         write_record(record)
         return response
 
+    def _context_tools_for(self, prompt: Prompt) -> ModuleContextTools | None:
+        """Builds the context-tool toolkit a prompt's query may use.
+
+        Args:
+            prompt: The prompt about to be queried.
+
+        Returns:
+            The toolkit, or None when no context tools are configured, the prompt
+            does not support them, or the module under test is not in memory.
+        """
+        if not config.configuration.large_language_model.context_tools:
+            return None
+        if not getattr(prompt, "supports_context_tools", False):
+            return None
+        toolkit = ModuleContextTools.for_module_under_test()
+        return toolkit if toolkit.available else None
+
+    def _run_tool_loop(  # noqa: PLR0914
+        self,
+        request: RenderedRequest,
+        toolkit: ModuleContextTools,
+        usage: CallUsage,
+    ) -> tuple[str | None, list[dict]]:
+        """Runs a tool-calling exchange for one logical LLM call.
+
+        The model answers with tool calls; each call is served from what Pynguin has
+        in memory (see :mod:`pynguin.large_language_model.tools`) and the result is
+        fed back, until the model answers with its test suite.  After
+        ``context_tools_max_calls`` tool calls, the tools are withdrawn: further
+        calls are refused and the model must write its tests with the context it
+        already retrieved.  The exchange is bounded by ``context_tools_max_turns``.
+
+        Args:
+            request: The rendered request to send (without tools).
+            toolkit: Serves the tool calls.
+            usage: The per-call usage the client fills in.
+
+        Returns:
+            The final text response (None if the exchange failed) and a log of the
+            tool calls for the trace.
+        """
+        llm_config = config.configuration.large_language_model
+        max_calls = llm_config.context_tools_max_calls
+        max_turns = max(2, llm_config.context_tools_max_turns)
+        messages: list[dict[str, Any]] = [dict(message) for message in request.messages]
+        schemas = toolkit.schemas()
+        log: list[dict] = []
+        seen_calls: set[str] = set()
+        content: str | None = None
+
+        for _turn in range(max_turns):
+            turn_request = dataclasses.replace(request, tools=schemas or None)
+            message = self._client.send_turn(turn_request, messages, usage=usage)
+            if message is None:
+                return (content, log) if content else (None, log)
+            calls = serialize_tool_calls(message)
+            content = message.content or content
+            if not calls:
+                return content, log
+            messages.append({
+                "role": "assistant",
+                "content": message.content or "",
+                "tool_calls": calls,
+            })
+            for call in calls:
+                arguments = call["function"]["arguments"]
+                name = call["function"]["name"]
+                if max_calls > 0 and len(log) >= max_calls:
+                    # Budget spent: withdraw the tools and let the model answer.
+                    schemas = []
+                    result = (
+                        f"Tool budget exhausted after {max_calls} calls: write the "
+                        "test suite now with what you already read."
+                    )
+                else:
+                    key = f"{name}:{arguments}"
+                    if key in seen_calls:
+                        # The model does not move on: withdraw the tools so the next
+                        # turn has to answer with what it has (small models repeat
+                        # calls as long as the tools are offered).
+                        schemas = []
+                        result = (
+                            "(you already made this exact call: use what you read "
+                            "and write the test suite)"
+                        )
+                    else:
+                        seen_calls.add(key)
+                        try:
+                            parsed = json.loads(arguments or "{}")
+                        except json.JSONDecodeError:
+                            parsed = None
+                        result = toolkit.call(name, parsed)
+                log.append({
+                    "name": name,
+                    "arguments": arguments,
+                    "result_chars": len(result),
+                })
+                _logger.debug("Context tool %s(%s) -> %d chars", name, arguments, len(result))
+                messages.append(_tool_message(call["id"], result))
+            count(RuntimeVariable.LLMContextToolCalls, len(calls))
+
+        _logger.warning(
+            "Context-tool exchange reached its %d-turn bound without a final answer.",
+            max_turns,
+        )
+        return content, log
+
     def query_traced(
         self,
         prompt: Prompt,
@@ -646,7 +831,9 @@ class LLMAgent:  # noqa: PLR0904
         prompt_text = request.messages[-1]["content"]
         self._llm_logical_queries += 1
 
-        if config.configuration.large_language_model.enable_response_caching:
+        toolkit = self._context_tools_for(prompt)
+
+        if toolkit is None and config.configuration.large_language_model.enable_response_caching:
             cached_response = self.cache.get(request)
             if cached_response is not None:
                 self._llm_cache_hits += 1
@@ -661,7 +848,11 @@ class LLMAgent:  # noqa: PLR0904
         response_text: str | None = None
 
         try:
-            response_text = self._client.send(request, usage=usage)
+            if toolkit is not None:
+                response_text, tool_log = self._run_tool_loop(request, toolkit, usage)
+                record.tool_calls = tool_log
+            else:
+                response_text = self._client.send(request, usage=usage)
 
             if response_text:
                 save_prompt_info_to_file(prompt_text, response_text)
@@ -704,7 +895,9 @@ class LLMAgent:  # noqa: PLR0904
         prompt_text = request.messages[-1]["content"]
         self._llm_logical_queries += 1
 
-        if config.configuration.large_language_model.enable_response_caching:
+        toolkit = self._context_tools_for(prompt)
+
+        if toolkit is None and config.configuration.large_language_model.enable_response_caching:
             cached_response = self.cache.get(request)
             if cached_response is not None:
                 self._llm_cache_hits += 1
@@ -720,7 +913,16 @@ class LLMAgent:  # noqa: PLR0904
         response_text: str | None = None
 
         try:
-            response_text = await self._client.send_async(request, usage=usage)
+            if toolkit is not None:
+                # The tool-calling turn is synchronous; run it off the event loop so
+                # the search is not blocked while the model thinks.
+                loop = asyncio.get_running_loop()
+                response_text, tool_log = await loop.run_in_executor(
+                    None, self._run_tool_loop, request, toolkit, usage
+                )
+                record.tool_calls = tool_log
+            else:
+                response_text = await self._client.send_async(request, usage=usage)
 
             if response_text:
                 save_prompt_info_to_file(prompt_text, response_text)
@@ -861,14 +1063,26 @@ class LLMAgent:  # noqa: PLR0904
         return self.query(self.build_test_generation_prompt(), purpose=CallPurpose.INITIAL.value)
 
     @staticmethod
-    def build_test_generation_prompt() -> TestCaseGenerationPrompt:
+    def build_test_generation_prompt() -> Prompt:
         """Builds the prompt asking for tests for the whole module under test.
+
+        With ``large_language_model.minimal_context_prompt`` and enabled context
+        tools, the prompt omits the module's code: the model retrieves what it
+        needs through the tools (see :mod:`pynguin.large_language_model.tools`).
 
         Returns:
             The prompt.
         """
-        module_code = get_module_context()
+        llm_config = config.configuration.large_language_model
         module_path = get_module_path()
+        if llm_config.minimal_context_prompt and context_tools_enabled():
+            return MinimalTestGenerationPrompt(
+                config.configuration.module_name,
+                get_importable_module_path(module_path),
+                get_context_tool_instructions(),
+                visibility_instructions=get_visibility_instructions(),
+            )
+        module_code = get_module_context()
 
         dependencies = ""
         usage_examples = ""

@@ -120,26 +120,41 @@ def test_outline_header_shows_size_and_smallness(toolkit, tmp_path):
     total = len((tmp_path / "fakepkg.py").read_text(encoding="utf-8").splitlines())
     assert f"({total} lines" in out.splitlines()[0]
     assert "small module" in out
-    assert "read_module(full=true)" in out
+    assert "read_module with no line range" in out
 
 
-def test_read_module_full_small_module(toolkit):
-    out = toolkit.read_module(full=True)
+def test_read_module_without_range_reads_whole_small_module(toolkit):
+    out = toolkit.read_module()
     assert "def add(a, b):" in out
     assert "class Calc:" in out  # everything, no 150-line window cut
     assert f"of {len(toolkit._source_lines(toolkit._module))}" in out
 
 
-def test_read_module_full_refused_for_big_module(toolkit, monkeypatch):
+def test_read_module_whole_refused_for_big_module(toolkit, monkeypatch):
     monkeypatch.setattr("pynguin.large_language_model.tools.FULL_READ_MAX_LINES", 10)
-    out = toolkit.read_module(full=True)
-    assert "read ranges instead" in out
+    out = toolkit.read_module()
+    assert "pass a start_line and an end_line" in out
+    # Passing a range still works on a big module.
+    ranged = toolkit.read_module(start_line=1, end_line=8)
+    assert "def add(a, b):" in ranged
 
 
-def test_read_module_full_ignores_range(toolkit):
-    out = toolkit.read_module(start_line=13, end_line=14, full=True)
-    assert "def add(a, b):" in out
-    assert "class Calc:" in out
+def test_read_module_start_only_reads_default_window(toolkit):
+    total = len(toolkit._source_lines(toolkit._module))
+    out = toolkit.read_module(start_line=1)
+    lines = [line for line in out.splitlines() if "|" in line]
+    assert len(lines) == total  # start 1 with no end reaches the file's end
+    out = toolkit.read_module(start_line=8)
+    lines = [line for line in out.splitlines() if "|" in line]
+    assert len(lines) == total - 7  # to the end of the file, within the 80-line window
+    assert "   8 |" in out
+
+
+def test_read_module_range_clamped(toolkit):
+    out = toolkit.read_module(start_line=6, end_line=14)
+    assert "   6 |" in out
+    assert "  14 |" in out
+    assert "class Calc" not in out
 
 
 def test_read_module_budget(toolkit):

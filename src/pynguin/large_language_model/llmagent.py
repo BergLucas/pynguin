@@ -517,7 +517,8 @@ def get_context_tool_instructions() -> str:
             "outline's line numbers. Use it for bodies you cannot infer.",
             f"- when the outline's header calls the module small (at most "
             f"{FULL_READ_MAX_LINES} lines), read its whole source in one call with "
-            "`read_module(full=true)` instead of several ranged reads.",
+            "`read_module` without start_line or end_line, instead of several "
+            "ranged reads.",
         ])
     if "get_docstrings" in names:
         lines.append(

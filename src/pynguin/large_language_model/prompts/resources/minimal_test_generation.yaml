@@ -31,8 +31,8 @@ system_message: |
     behaviour you cannot infer from signatures alone (validation logic, raised
     exceptions, edge cases).
   - If the outline's header says the module is small, read its entire source at
-    once with `read_module(full=true)` -- one call, complete context -- instead of
-    reading it range by range.
+    once with `read_module` without `start_line` or `end_line` -- one call, complete
+    context -- instead of reading it range by range.
   - Once you have enough context, stop calling tools and answer with the test suite
     only: a single Markdown code block fenced with ```python, no prose around it.
 user_message_template: |

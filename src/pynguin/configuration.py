@@ -1401,13 +1401,13 @@ class LLMConfiguration:
     run and cached.  Requires an OpenAI-compatible endpoint that supports
     tool calling, e.g. Ollama.  See ``minimal_context_prompt``."""
 
-    context_tools_max_calls: int = 6
+    context_tools_max_calls: int = 10
     """The maximum number of tool calls a single generation query may make.  Once
     the budget is spent, the tools are withdrawn from the conversation and the model
     must write its tests with the context it already retrieved.  Set to <= 0 to let
     the model decide (bounded by ``context_tools_max_turns``)."""
 
-    context_tools_max_turns: int = 8
+    context_tools_max_turns: int = 25
     """The maximum number of assistant turns of one tool-calling exchange, counting
     the final answer.  Bounds the loop independently of the tool-call budget."""
 

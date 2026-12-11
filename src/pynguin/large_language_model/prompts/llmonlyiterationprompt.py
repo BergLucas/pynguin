@@ -22,6 +22,10 @@ if TYPE_CHECKING:
     from pynguin.large_language_model.targets import TargetDiagnosis
     from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
+#: The answer to a one-callable round is a focused suite of a few tests: cap its
+#: generation so a model that ignores the bound pays seconds, not minutes.
+ONE_CALLABLE_MAX_TOKENS = 1200
+
 
 class LLMOnlyIterationPrompt(Prompt):
     """Asks for tests for the uncovered callables, with the feedback of the last rounds.
@@ -107,9 +111,10 @@ class LLMOnlyIterationPrompt(Prompt):
         """Builds the rendered request.
 
         Returns:
-            The rendered request.
+            The rendered request; with ``one_callable``, its output is capped
+            (``ONE_CALLABLE_MAX_TOKENS``) so the focused suite stays short.
         """
-        return self.render(
+        request = self.render(
             uncovered_targets=self._targets.build_callables_prompt_section(),
             module_code=self.module_code,
             module_path=self.module_path,
@@ -123,3 +128,8 @@ class LLMOnlyIterationPrompt(Prompt):
             one_callable=self.one_callable,
             tool_mode=self.supports_context_tools,
         )
+        if self.one_callable:
+            import dataclasses  # noqa: PLC0415
+
+            return dataclasses.replace(request, max_tokens=ONE_CALLABLE_MAX_TOKENS)
+        return request

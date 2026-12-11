@@ -648,15 +648,11 @@ class ModuleContextTools:
             ratio = covered / total if total else 0.0
             marker = f"{covered}/{total} statements ({ratio:.0%})"
             entries.append((ratio, f"- {name} (lines {start}-{end}): {marker}"))
-        header = (
-            f"# coverage of {report.module}: "
-            f"lines {report.lines.covered}/{report.lines.existing}"
-            + (
-                f", branches {report.branches.covered}/{report.branches.existing}"
-                if report.branches.existing
-                else ""
-            )
-        )
+        header = f"# coverage of {report.module}:"
+        if report.lines.existing:
+            header += f" lines {report.lines.covered}/{report.lines.existing}"
+        if report.branches.existing:
+            header += f", branches {report.branches.covered}/{report.branches.existing}"
         if not entries:
             return header + "\n# the module defines no inspectable callables"
         entries.sort(key=operator.itemgetter(0, 1))

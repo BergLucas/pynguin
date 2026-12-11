@@ -290,6 +290,62 @@ def test_iteration_publishes_problem_cards(algorithm):
     algorithm._problem_cards.record_admitted.assert_called_once_with([card], generation.chromosomes)
 
 
+def test_one_callable_rounds_rotate_over_the_page(algorithm, monkeypatch):
+    """coverage_context: one callable per round, round-robin over the least covered."""
+    monkeypatch.setattr(config.configuration.large_language_model, "coverage_context", True)
+    targets = {MagicMock(spec=GenericCallableAccessibleObject): ratio for ratio in (0.0, 0.1, 0.2)}
+    (t0, t1, t2) = list(targets)
+    chosen: list = []
+    generation = _generation()
+    algorithm.model.llm_test_case_handler.generate_chromosomes.return_value = generation
+
+    def _capture(callables, *_args, **_kwargs):
+        chosen.extend(callables)
+        return MagicMock(spec=LLMOnlyIterationPrompt)
+
+    with (
+        patch.object(llmonly_module, "LLMOnlyIterationPrompt", side_effect=_capture),
+        patch.object(llmonly_module, "target_name", return_value="f"),
+        patch.object(llmonly_module, "seed_coverage_context", return_value=""),
+    ):
+        algorithm._number_of_goals = 3
+        for iteration in range(3):
+            algorithm._iterations = iteration
+            algorithm._query_iteration(targets, {})
+
+    assert chosen == [t0, t1, t2]  # one per round, rotating over the page
+
+
+def test_one_callable_rounds_stop_at_the_page_size(algorithm, monkeypatch):
+    """A page bigger than COVERAGE_PAGE rotates over its first COVERAGE_PAGE only."""
+    from pynguin.large_language_model.tools import COVERAGE_PAGE  # noqa: PLC0415
+
+    monkeypatch.setattr(config.configuration.large_language_model, "coverage_context", True)
+    targets = {
+        MagicMock(spec=GenericCallableAccessibleObject): 0.0 for _ in range(COVERAGE_PAGE + 3)
+    }
+    page = list(targets)[:COVERAGE_PAGE]
+    chosen: list = []
+    algorithm.model.llm_test_case_handler.generate_chromosomes.return_value = _generation()
+
+    def _capture(callables, *_args, **_kwargs):
+        chosen.extend(callables)
+        return MagicMock(spec=LLMOnlyIterationPrompt)
+
+    with (
+        patch.object(llmonly_module, "LLMOnlyIterationPrompt", side_effect=_capture),
+        patch.object(llmonly_module, "target_name", return_value="f"),
+        patch.object(llmonly_module, "seed_coverage_context", return_value=""),
+    ):
+        algorithm._number_of_goals = 3
+        for iteration in range(COVERAGE_PAGE + 3):
+            algorithm._iterations = iteration
+            algorithm._query_iteration(targets, {})
+
+    # 8 rounds over a page of 5: full turns plus a partial one, never beyond.
+    assert chosen == (page + page)[: COVERAGE_PAGE + 3]
+
+
 def _executed(code: str, exceptions: dict[int, BaseException]) -> tcc.TestCaseChromosome:
     (test_case,) = deserialize_code_to_testcases(
         code, test_cluster=MagicMock(), create_assertions=True

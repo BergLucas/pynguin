@@ -8,7 +8,7 @@ user_message_template: |
   ### Task
   The pytest tests written so far do not cover all of the module under test.
   {% if one_callable -%}
-  Work on the LEAST covered callable below, the first one with uncovered statements,
+  Work on THE callable below (one of the least covered, chosen for this round),
   and aim at 100% statement and branch coverage OF THAT ONE CALLABLE: read it with
   `get_function_coverage` and write a focused suite of AT MOST 5 test functions that
   together hit all its uncovered lines and branch outcomes. Do not read anything

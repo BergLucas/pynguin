@@ -30,6 +30,7 @@ from pynguin.large_language_model.llmagent import (
 from pynguin.large_language_model.parsing.deserializer import outermost_calls
 from pynguin.large_language_model.prompts.llmonlyiterationprompt import LLMOnlyIterationPrompt
 from pynguin.large_language_model.targets import goals_of_targets, source_range
+from pynguin.large_language_model.tools import COVERAGE_PAGE
 from pynguin.large_language_model.tracing import CallPurpose
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
@@ -254,10 +255,17 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
         cards = [card for diagnosis in diagnostics.values() for card in diagnosis.cards]
         self._problem_cards.mark_published(cards)
         llm_config = config.configuration.large_language_model
-        # coverage_context: one callable per round, the least covered one
-        # (targets_map is sorted by coverage ratio, ascending).
+        # coverage_context: one callable per round, rotating over the least
+        # covered page.  Always taking the single least covered one wedges the
+        # run on it while its goals stay out of reach (measured: 30 rounds on
+        # one dunder method, coverage flat); the round-robin spends the budget
+        # across the whole page instead.
         one_callable = llm_config.coverage_context
-        targets = list(targets_map)[: 1 if one_callable else len(targets_map)]
+        if one_callable:
+            page = list(targets_map)[:COVERAGE_PAGE]
+            targets = [page[self._iterations % len(page)]]
+        else:
+            targets = list(targets_map)
         names = [target_name(gao) for gao in targets]
         # Tool mode keeps the prompt small: the targets section already names the
         # callables, so the module section is only the compact coverage page; the

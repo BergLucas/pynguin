@@ -436,7 +436,16 @@ class ModuleContextTools:
             self._outline_node(node, out)
         header = f"# outline of {target.__name__} ({len(lines)} lines"
         if len(lines) <= FULL_READ_MAX_LINES:
-            header += ", a small module: read_module with no line range returns its whole source"
+            if (
+                target is self._module
+                and config.configuration.large_language_model.coverage_context
+            ):
+                # The small-context workflow: bodies come from the coverage tool.
+                header += ", read a callable's body with get_function_coverage"
+            else:
+                header += (
+                    ", a small module: read_module with no line range returns its whole source"
+                )
         header += ")\n"
         if not out:
             return header + f"# {target.__name__}: no top-level definitions"

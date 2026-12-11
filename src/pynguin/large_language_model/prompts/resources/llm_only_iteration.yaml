@@ -71,12 +71,13 @@ user_message_template: |
   ### Module under test
   - Module path: `{{ module_path }}`
   {% if tool_mode -%}
-  - Overview (outline, public API, and coverage of the current suite per callable):
+  - Current coverage of the suite, per callable (least covered page; the outline of
+    the module is in the first message of this conversation):
   ```
   {{ module_code }}
   ```
-  Read the bodies you need with the context tools (`read_module`,
-  `get_function_coverage`).
+  Read your callable with `get_function_coverage` (not its source body with
+  `read_module`); `find_symbol` resolves a name to its module and line range.
   {% else -%}
   - Module source code:
   ```python

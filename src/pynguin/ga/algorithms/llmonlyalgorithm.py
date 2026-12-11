@@ -20,9 +20,11 @@ import pynguin.testcase.testcase as tc
 import pynguin.utils.statistics.stats as stat
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, describe_failing_tests
 from pynguin.large_language_model.llmagent import (
+    context_tools_enabled,
     get_importable_module_path,
     get_module_context,
     get_visibility_instructions,
+    seed_module_context,
     target_name,
 )
 from pynguin.large_language_model.parsing.deserializer import outermost_calls
@@ -251,18 +253,26 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
         """
         cards = [card for diagnosis in diagnostics.values() for card in diagnosis.cards]
         self._problem_cards.mark_published(cards)
-        targets = list(targets_map)
+        llm_config = config.configuration.large_language_model
+        # coverage_context: one callable per round, the least covered one
+        # (targets_map is sorted by coverage ratio, ascending).
+        one_callable = llm_config.coverage_context
+        targets = list(targets_map)[: 1 if one_callable else len(targets_map)]
         names = [target_name(gao) for gao in targets]
+        tool_mode = one_callable and llm_config.minimal_context_prompt and context_tools_enabled()
+        module_code = seed_module_context() if tool_mode else get_module_context(names)
         prompt = LLMOnlyIterationPrompt(
             targets,
-            get_module_context(names),
+            module_code,
             get_importable_module_path(),
             coverage_summary=self._coverage_summary(),
             failures=self._failure_summary(),
             existing_tests=self._example_tests(targets),
-            diagnostics=diagnostics,
+            diagnostics={gao: diagnostics[gao] for gao in targets if gao in diagnostics},
             visibility_instructions=get_visibility_instructions(),
-            tests_per_query=config.configuration.large_language_model.tests_per_query,
+            tests_per_query=llm_config.tests_per_query,
+            one_callable=one_callable,
+            tool_mode=tool_mode,
         )
         generation = self.model.llm_test_case_handler.generate_chromosomes(
             prompt,

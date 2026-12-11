@@ -325,6 +325,12 @@ class ContextTool(str, enum.Enum):
     SOURCE = "SOURCE"
     """``read_module``: a filtered, numbered range of the module's source lines."""
 
+    COVERAGE = "COVERAGE"
+    """``get_coverage_overview`` / ``get_function_coverage``: the coverage the current
+    test suite reached, module-wide (the least-covered callables first) and per line
+    inside one callable.  From the search's latest coverage snapshot; answers that no
+    test ran yet before the first iteration."""
+
 
 class StatisticsBackend(str, enum.Enum):
     """The different available statistics backends to write statistics."""
@@ -1419,6 +1425,14 @@ class LLMConfiguration:
     needs through the context tools (``context_tools``).  A model that needs no
     extra context gets a small prompt; one that does pulls precisely what it wants.
     Has no effect when no context tools are enabled."""
+
+    coverage_context: bool = False
+    """Whether the minimal-context prompt and the follow-up prompts seed the model
+    with the current coverage (module totals and the least-covered callables first,
+    from the search's latest snapshot) and ask for one targeted callable per
+    response.  Requires ``COVERAGE`` in ``context_tools`` for the model to drill
+    into individual functions; without the snapshot the prompts simply carry no
+    coverage section."""
 
     max_retries: int = 8
     """The maximum number of retries for LLM requests."""

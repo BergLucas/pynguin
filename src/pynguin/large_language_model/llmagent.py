@@ -55,8 +55,8 @@ from pynguin.large_language_model.prompts.uncoveredtargetsprompt import (
 )
 from pynguin.large_language_model.tools import (
     FULL_READ_MAX_LINES,
-    TOOL_SCHEMAS,
     ModuleContextTools,
+    names_for,
 )
 from pynguin.large_language_model.tracing import (
     CallOutcome,
@@ -506,10 +506,19 @@ def get_context_tool_instructions() -> str:
     if not context_tools_enabled():
         return ""
     names = {
-        TOOL_SCHEMAS[tool]["function"]["name"]
+        name
         for tool in config.configuration.large_language_model.context_tools
+        for name in names_for(tool)
     }
     lines = []
+    if "get_coverage_overview" in names:
+        lines.extend([
+            "- `get_coverage_overview()` shows what the tests so far cover: module "
+            "totals and per callable (least covered first). Call it FIRST and pick "
+            "the callable that gains the most coverage.",
+            "- `get_function_coverage(symbol='name')` shows that callable's lines "
+            "marked NOT covered, with branch outcomes; write for exactly those.",
+        ])
     if "read_module" in names:
         lines.extend([
             "- `read_module(start_line=N, end_line=M)` reads at most 150 numbered "
@@ -543,18 +552,24 @@ def get_context_tool_instructions() -> str:
     )
 
 
-def _seed_module_context() -> str:
+def seed_module_context() -> str:
     """Builds the overview of the module under test that the prompt starts from.
 
     It reuses the context tools on the module under test: the outline (every
     definition with signature and line number) and the public API, both served
-    from memory.
+    from memory.  With the coverage tool enabled it also carries the current
+    coverage per callable (least covered first), so the model starts on the
+    biggest gap instead of spending tool calls to find it.
 
     Returns:
         The overview.
     """
     toolkit = ModuleContextTools.for_module_under_test()
     parts = [part for part in (toolkit.get_module_outline(), toolkit.get_api_signatures()) if part]
+    if config.configuration.large_language_model.coverage_context:
+        coverage = toolkit.get_coverage_overview()
+        if not coverage.startswith(("No test", "get_coverage_overview:")):
+            parts.append(coverage)
     return "\n\n".join(parts)
 
 
@@ -1128,8 +1143,9 @@ class LLMAgent:  # noqa: PLR0904
                 config.configuration.module_name,
                 get_importable_module_path(module_path),
                 get_context_tool_instructions(),
-                _seed_module_context(),
+                seed_module_context(),
                 visibility_instructions=get_visibility_instructions(),
+                one_callable=llm_config.coverage_context,
             )
         module_code = get_module_context()
 

@@ -29,7 +29,9 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import inspect
 import logging
+import operator
 import re
 import sys
 import threading
@@ -37,6 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 import pynguin.configuration as config
 from pynguin.refinement.api_signatures import describe_module_api
+from pynguin.utils.report import CoverageReport, latest_coverage_report
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -58,6 +61,8 @@ FULL_READ_MAX_LINES = 400
 MAX_LINE_LEN = 400
 #: Maximum number of symbols a single ``get_docstrings`` call resolves.
 MAX_DOCSTRING_SYMBOLS = 12
+#: Maximum number of callables a single ``get_coverage_overview`` call lists.
+MAX_COVERAGE_OVERVIEW_ENTRIES = 60
 
 _MODULE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _SYMBOL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
@@ -100,7 +105,7 @@ _MODULE_ARG = {
 }
 
 
-TOOL_SCHEMAS: dict[config.ContextTool, dict] = {
+TOOL_SCHEMAS: dict[config.ContextTool, dict | list[dict]] = {
     config.ContextTool.OUTLINE: _tool(
         "get_module_outline",
         "List the classes, functions and methods of a project module with their "
@@ -135,6 +140,37 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict] = {
         },
         ["symbols"],
     ),
+    config.ContextTool.COVERAGE: [
+        _tool(
+            "get_coverage_overview",
+            "Show the coverage the current test suite reached: the module totals and "
+            "one line per callable (function, method or constructor) with its "
+            "statement coverage and line range, least covered first. Use it to pick "
+            "which callable increases coverage the most; drill into it with "
+            "get_function_coverage.",
+            {"module": _MODULE_ARG},
+            [],
+        ),
+        _tool(
+            "get_function_coverage",
+            "Show one callable line by line: each of its source lines marked covered "
+            "or NOT covered, with the branch outcomes per line when the line has "
+            "branches (e.g. '1/2 branches' means one of its two branch outcomes was "
+            "never taken). Use it to write tests that hit exactly the missing lines "
+            "and branch outcomes.",
+            {
+                "module": _MODULE_ARG,
+                "symbol": {
+                    "type": "string",
+                    "description": (
+                        "Name of the callable, e.g. 'moving_average' or "
+                        "'Statistics.mean' for a method."
+                    ),
+                },
+            },
+            ["symbol"],
+        ),
+    ],
     config.ContextTool.SOURCE: _tool(
         "read_module",
         "Read numbered lines from the source file of a project module; lines "
@@ -167,6 +203,31 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict] = {
         [],
     ),
 }
+
+
+def schemas_for(tool: config.ContextTool) -> list[dict]:
+    """The OpenAI tool schema(s) a context tool contributes to a request.
+
+    Args:
+        tool: The configured context tool.
+
+    Returns:
+        Its schema(s) as a list (most tools are one schema; COVERAGE is two).
+    """
+    schema = TOOL_SCHEMAS[tool]
+    return list(schema) if isinstance(schema, list) else [schema]
+
+
+def names_for(tool: config.ContextTool) -> set[str]:
+    """The tool names a context tool exposes to the model.
+
+    Args:
+        tool: The configured context tool.
+
+    Returns:
+        The names of its schemas' functions.
+    """
+    return {schema["function"]["name"] for schema in schemas_for(tool)}
 
 
 def _signature_of(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
@@ -505,6 +566,153 @@ class ModuleContextTools:
         return f"# {target.__name__}, lines {start}-{end} of {len(lines)}\n" + "\n".join(kept)
 
     # ------------------------------------------------------------------
+    # Coverage (from the search's latest snapshot)
+    # ------------------------------------------------------------------
+
+    def _coverage_report_or_message(self, module: str | None) -> CoverageReport | str:
+        """The coverage snapshot usable for a coverage query.
+
+        Args:
+            module: The module argument the model passed, if any.
+
+        Returns:
+            The latest report, or a message telling the model what to do instead.
+        """
+        name = module or ""
+        if name and name not in {"", self._module_name()}:
+            return (
+                "get_coverage_overview: coverage is tracked for the module under test "
+                f"only, not for {name!r}; omit the module argument."
+            )
+        report = latest_coverage_report()
+        if report is None:
+            return (
+                "No test has run yet, so there is no coverage to report; write your "
+                "tests from the module overview."
+            )
+        return report
+
+    def get_coverage_overview(self, module: str | None = None) -> str:
+        """Shows per-callable coverage, least covered callables first.
+
+        Args:
+            module: The module name; only the module under test has coverage.
+
+        Returns:
+            The module totals plus one line per callable, or a notice.
+        """
+        report = self._coverage_report_or_message(module)
+        if isinstance(report, str):
+            return report
+        target = self._module
+        lines = self._source_lines(target) if target is not None else None
+        if lines is None:
+            return "get_coverage_overview: no source file available for the module."
+        try:
+            tree = ast.parse("\n".join(lines))
+        except SyntaxError:
+            return "get_coverage_overview: the module source could not be parsed."
+
+        definitions: list[tuple[str, int, int]] = []
+        self._collect_definitions(tree.body, "", definitions)
+        annotations = report.line_annotations
+        entries: list[tuple[float, str]] = []
+        for name, start, end in definitions:
+            covered = total = 0
+            for line in annotations:
+                if start <= line.line_no <= end:
+                    total += line.total.existing
+                    covered += line.total.covered
+            ratio = covered / total if total else 0.0
+            marker = f"{covered}/{total} statements ({ratio:.0%})"
+            entries.append((ratio, f"- {name} (lines {start}-{end}): {marker}"))
+        header = (
+            f"# coverage of {report.module}: "
+            f"lines {report.lines.covered}/{report.lines.existing}"
+            + (
+                f", branches {report.branches.covered}/{report.branches.existing}"
+                if report.branches.existing
+                else ""
+            )
+        )
+        if not entries:
+            return header + "\n# the module defines no inspectable callables"
+        entries.sort(key=operator.itemgetter(0, 1))
+        shown = [text for _, text in entries[:MAX_COVERAGE_OVERVIEW_ENTRIES]]
+        if len(entries) > len(shown):
+            shown.append(f"- ... {len(entries) - len(shown)} more, all better covered")
+        return (
+            header + "\nPer callable, least covered first (drill into one with "
+            "get_function_coverage(symbol=...)):\n" + "\n".join(shown)
+        )
+
+    @staticmethod
+    def _collect_definitions(
+        body: list[ast.stmt], prefix: str, out: list[tuple[str, int, int]]
+    ) -> None:
+        """Collects (qualified name, first line, last line) of functions and classes.
+
+        A class contributes its own header span only if it has no methods (e.g. an
+        enum or dataclass tested through its body); its methods are listed as
+        ``Class.method``.
+        """
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                methods: list[tuple[str, int, int]] = []
+                ModuleContextTools._collect_definitions(node.body, "", methods)
+                if methods:
+                    out.extend((f"{prefix}{node.name}.{m}", s, e) for m, s, e in methods)
+                else:
+                    end = node.end_lineno or node.lineno
+                    out.append((f"{prefix}{node.name}", node.lineno, end))
+            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                end = node.end_lineno or node.lineno
+                out.append((f"{prefix}{node.name}", node.lineno, end))
+
+    def get_function_coverage(self, symbol: str, module: str | None = None) -> str:
+        """Shows one callable's source lines marked covered or NOT covered.
+
+        Args:
+            symbol: The dotted callable name ('Class.method' for a method).
+            module: The module name; only the module under test has coverage.
+
+        Returns:
+            The annotated lines, or a notice.
+        """
+        report = self._coverage_report_or_message(module)
+        if isinstance(report, str):
+            return "get_function_coverage: " + report.removeprefix("get_coverage_overview: ")
+        target = self._module
+        if not isinstance(symbol, str) or not _SYMBOL_RE.fullmatch(symbol):
+            return "get_function_coverage: invalid symbol name"
+        obj = self._resolve_symbol(target, symbol) if target is not None else None
+        if obj is None:
+            return f"get_function_coverage: {symbol!r} not found in the module under test"
+        try:
+            _, start = inspect.getsourcelines(obj)
+            end = start + len(inspect.getsourcelines(obj)[0]) - 1
+        except (TypeError, OSError):
+            return f"get_function_coverage: no source lines for {symbol!r}"
+        lines = self._source_lines(target)
+        if lines is None:
+            return f"get_function_coverage: no source file for {target.__name__}"
+        by_line = {annotation.line_no: annotation for annotation in report.line_annotations}
+        out = []
+        for number in range(start, min(end, len(lines)) + 1):
+            annotation = by_line.get(number)
+            if annotation is None or annotation.total.existing == 0:
+                continue  # not executable (blank lines, decorators, comments)
+            mark = "    " if annotation.total.covered else "NOT "
+            extra = ""
+            if annotation.branches.existing:
+                branches = annotation.branches
+                extra = f"  <- {branches.covered}/{branches.existing} branch outcomes"
+            out.append(f"{number:4d} |{mark}{lines[number - 1][:MAX_LINE_LEN]}{extra}")
+        if not out:
+            return f"get_function_coverage: no executable line found inside {symbol!r}"
+        return f"# {symbol}, lines {start}-{end} ('NOT' = never executed)\n" + "\n".join(out)
+
+    # ------------------------------------------------------------------
     # Dispatch
     # ------------------------------------------------------------------
 
@@ -515,7 +723,7 @@ class ModuleContextTools:
             The list of schemas, empty when no context tool is configured.
         """
         llm_config = config.configuration.large_language_model
-        return [TOOL_SCHEMAS[tool] for tool in llm_config.context_tools]
+        return [schema for tool in llm_config.context_tools for schema in schemas_for(tool)]
 
     def call(self, name: str, arguments: dict) -> str:
         """Executes one tool call and returns its result for the model.
@@ -533,10 +741,13 @@ class ModuleContextTools:
             "get_api_signatures": self.get_api_signatures,
             "get_docstrings": self.get_docstrings,
             "read_module": self.read_module,
+            "get_coverage_overview": self.get_coverage_overview,
+            "get_function_coverage": self.get_function_coverage,
         }
         enabled = {
-            TOOL_SCHEMAS[tool]["function"]["name"]
+            name
             for tool in config.configuration.large_language_model.context_tools
+            for name in names_for(tool)
         }
         handler = handlers.get(name)
         if handler is None or name not in enabled:

@@ -78,7 +78,12 @@ from pynguin.utils.exceptions import ConstructionFailedException
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
 )
-from pynguin.utils.report import CoverageReport, LineAnnotation, get_coverage_report
+from pynguin.utils.report import (
+    CoverageReport,
+    LineAnnotation,
+    get_coverage_report,
+    record_coverage_report,
+)
 
 _MAX_REPORTED_FAILURES = 5
 
@@ -1267,6 +1272,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             self.executor.subject_properties,
             set(config.configuration.search_algorithm.coverage_metrics),
         )
+        # The snapshot the coverage context tools answer from.
+        record_coverage_report(coverage_report)
         line_annotations: list[LineAnnotation] = coverage_report.line_annotations
 
         candidates = (

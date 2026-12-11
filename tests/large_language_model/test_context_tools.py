@@ -11,6 +11,7 @@ import ast
 import importlib.util
 import sys
 import types
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -269,3 +270,91 @@ def test_real_imported_module(tmp_path, monkeypatch):
         assert "def f" in toolkit.read_module()
     finally:
         sys.modules.pop("realsample", None)
+
+
+# ---------------------------------------------------------------------------
+# The coverage tools (COVERAGE): answers from the search's latest snapshot
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def coverage_snapshot(fake_module):
+    """A recorded report over the fake module: add() covered, Calc.mul() not."""
+    from pynguin.utils.report import (  # noqa: PLC0415
+        CoverageEntry,
+        CoverageReport,
+        LineAnnotation,
+        record_coverage_report,
+    )
+
+    lines = Path(fake_module.__file__).read_text(encoding="utf-8").splitlines()
+    # fake module source: def add at 7, return at 14; class Calc at 17, def mul at 20,
+    # return at 22.  add() is fully covered, mul() not at all.
+    annotations = []
+    for idx in range(1, len(lines) + 1):
+        existing = 1 if idx in {7, 14, 17, 20, 22} else 0
+        covered = 1 if idx in {7, 14} else 0
+        annotations.append(
+            LineAnnotation(
+                idx,
+                CoverageEntry(covered, existing),
+                CoverageEntry(),
+                CoverageEntry(),
+                CoverageEntry(covered, existing),
+            )
+        )
+    report = CoverageReport(
+        module=fake_module.__name__,
+        source=lines,
+        branches=CoverageEntry(),
+        branchless_code_objects=CoverageEntry(),
+        lines=CoverageEntry(2, 4),
+        line_annotations=annotations,
+    )
+    record_coverage_report(report)
+    return report
+
+
+def test_coverage_overview_without_snapshot(toolkit, monkeypatch):
+    monkeypatch.setattr("pynguin.utils.report._LATEST_REPORT", None)
+    assert toolkit.get_coverage_overview().startswith("No test has run yet")
+
+
+def test_coverage_overview_lists_least_covered_first(toolkit, coverage_snapshot):  # noqa: ARG001
+    out = toolkit.get_coverage_overview()
+    assert "add" in out
+    assert "Calc.mul" in out
+    assert out.index("Calc.mul") < out.index("add")  # the uncovered callable comes first
+    assert "2/2 statements" in out
+    assert "0/2 statements" in out
+
+
+def test_coverage_overview_rejects_other_module(toolkit, coverage_snapshot):
+    _ = coverage_snapshot  # the snapshot only: the answer rejects the wrong module
+    assert "module under test only" in toolkit.get_coverage_overview(module="other.mod")
+
+
+def test_function_coverage_marks_uncovered_lines(toolkit, coverage_snapshot):  # noqa: ARG001
+    out = toolkit.get_function_coverage("Calc.mul")
+    assert "NOT " in out  # the uncovered return line
+    out = toolkit.get_function_coverage("add")
+    assert "NOT " not in out
+
+
+def test_function_coverage_unknown_symbol(toolkit, coverage_snapshot):  # noqa: ARG001
+    assert "not found" in toolkit.get_function_coverage("nope")
+
+
+def test_coverage_tools_dispatch(toolkit, coverage_snapshot, monkeypatch):
+    _ = coverage_snapshot  # the snapshot only: the tools answer from it
+    monkeypatch.setattr(
+        config.configuration.large_language_model,
+        "context_tools",
+        [config.ContextTool.COVERAGE],
+    )
+    assert "coverage" in toolkit.call("get_coverage_overview", {}).lower()
+    assert "NOT " in toolkit.call("get_function_coverage", {"symbol": "Calc.mul"})
+    # Enabled list governs: the source tool is off here.
+    assert toolkit.call("read_module", {}).startswith("error:")
+    schemas = {schema["function"]["name"] for schema in toolkit.schemas()}
+    assert schemas == {"get_coverage_overview", "get_function_coverage"}

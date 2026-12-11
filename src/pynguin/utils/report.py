@@ -13,6 +13,7 @@ import datetime
 import importlib.resources
 import inspect
 import sys
+import threading
 import typing
 import xml.etree.ElementTree as ET  # noqa: S405
 
@@ -131,6 +132,36 @@ class CoverageReport:
 
     # Achieved line coverage
     line_coverage: float | None = None
+
+
+_LATEST_REPORT_LOCK = threading.Lock()
+_LATEST_REPORT: CoverageReport | None = None
+
+
+def record_coverage_report(report: CoverageReport) -> None:
+    """Makes ``report`` the run's latest coverage snapshot.
+
+    The search calls this once per iteration, with the report it computed anyway for
+    its own target selection; the context tools (``get_coverage_overview``,
+    ``get_function_coverage``) answer from this snapshot instead of re-executing the
+    suite (see :func:`latest_coverage_report`).
+
+    Args:
+        report: The freshly computed coverage report.
+    """
+    global _LATEST_REPORT  # noqa: PLW0603
+    with _LATEST_REPORT_LOCK:
+        _LATEST_REPORT = report
+
+
+def latest_coverage_report() -> CoverageReport | None:
+    """The latest snapshot recorded by :func:`record_coverage_report`.
+
+    Returns:
+        The report the search recorded last, or None when no test has run yet.
+    """
+    with _LATEST_REPORT_LOCK:
+        return _LATEST_REPORT
 
 
 def get_coverage_report(

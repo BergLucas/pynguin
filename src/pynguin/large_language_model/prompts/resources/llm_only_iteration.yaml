@@ -6,9 +6,16 @@
 
 user_message_template: |
   ### Task
-  The pytest tests written so far do not cover all of the module under test. Write
-  additional tests that exercise the uncovered callables below, covering their
+  The pytest tests written so far do not cover all of the module under test.
+  {% if one_callable -%}
+  Work on the LEAST covered callable below, the first one with uncovered statements:
+  drill into it with `get_function_coverage` and write tests that hit exactly its
+  uncovered lines and branch outcomes. Do not rewrite tests for what is already
+  covered.
+  {% else -%}
+  Write additional tests that exercise the uncovered callables below, covering their
   statements and branches.
+  {% endif -%}
   {% if tests_per_query > 0 -%}
   Write exactly {{ tests_per_query }} test functions.
   {% endif %}
@@ -63,10 +70,19 @@ user_message_template: |
 
   ### Module under test
   - Module path: `{{ module_path }}`
+  {% if tool_mode -%}
+  - Overview (outline, public API, and coverage of the current suite per callable):
+  ```
+  {{ module_code }}
+  ```
+  Read the bodies you need with the context tools (`read_module`,
+  `get_function_coverage`).
+  {% else -%}
   - Module source code:
   ```python
   {{ module_code }}
   ```
+  {% endif -%}
 
   ### Output
   Return only the new tests as a single ```python code block.

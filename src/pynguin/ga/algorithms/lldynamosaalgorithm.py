@@ -31,7 +31,12 @@ import pynguin.configuration as config
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
 )
-from pynguin.utils.report import CoverageReport, LineAnnotation, get_coverage_report
+from pynguin.utils.report import (
+    CoverageReport,
+    LineAnnotation,
+    get_coverage_report,
+    record_coverage_report,
+)
 
 
 class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
@@ -254,6 +259,8 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
             self.executor.subject_properties,
             set(config.configuration.search_algorithm.coverage_metrics),
         )
+        # The snapshot the coverage context tools answer from.
+        record_coverage_report(coverage_report)
         line_annotations: list[LineAnnotation] = coverage_report.line_annotations
 
         gao_coverage_map = self._calculate_gao_coverage_map(

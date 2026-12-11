@@ -46,12 +46,16 @@ class LLMOnlyIterationPrompt(Prompt):
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis] | None = None,
         visibility_instructions: str = "",
         tests_per_query: int = 0,
+        one_callable: bool = False,
+        tool_mode: bool = False,
     ):
         """Initializes the prompt.
 
         Args:
             callables: The uncovered callables.
-            module_code: Source code of the module.
+            module_code: Source code of the module, or its compact overview (outline
+                and public API plus the coverage per callable) when ``tool_mode`` is
+                set and the query runs with the context tools.
             module_path: Importable path of the module.
             coverage_summary: The coverage the tests reached so far.
             failures: Why the tests of the last round failed; empty if none failed.
@@ -62,6 +66,12 @@ class LLMOnlyIterationPrompt(Prompt):
                 module the generated tests may call.
             tests_per_query: How many test functions to ask for; 0 asks for no
                 particular number.
+            one_callable: Whether to ask for tests for a single callable instead of
+                all listed ones (``large_language_model.coverage_context``).
+            tool_mode: Whether the query of this prompt runs with the context tools
+                attached, so ``module_code`` is the overview and the model reads
+                bodies through the tools (``minimal_context_prompt`` and
+                ``coverage_context``).
         """
         self._targets = UncoveredTargetsPrompt(
             callables, module_code, module_path, diagnostics=diagnostics
@@ -73,6 +83,8 @@ class LLMOnlyIterationPrompt(Prompt):
         self.coverage_summary = coverage_summary
         self.failures = failures
         self.existing_tests = list(existing_tests)
+        self.one_callable = one_callable
+        self.supports_context_tools = tool_mode
         super().__init__()
 
     def _template_vars(self) -> list[str]:
@@ -87,6 +99,8 @@ class LLMOnlyIterationPrompt(Prompt):
             "existing_tests",
             "module_name",
             "module_alias",
+            "one_callable",
+            "tool_mode",
         ]
 
     def render_request(self) -> RenderedRequest:
@@ -106,4 +120,6 @@ class LLMOnlyIterationPrompt(Prompt):
             existing_tests=self.existing_tests,
             module_name=config.configuration.module_name,
             module_alias=get_module_alias(config.configuration.module_name),
+            one_callable=self.one_callable,
+            tool_mode=self.supports_context_tools,
         )

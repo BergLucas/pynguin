@@ -34,6 +34,7 @@ class MinimalTestGenerationPrompt(Prompt):
         module_context: str,
         *,
         visibility_instructions: str = "",
+        one_callable: bool = False,
     ):
         """Creates a new prompt.
 
@@ -44,16 +45,22 @@ class MinimalTestGenerationPrompt(Prompt):
             tool_instructions: Prose describing the context tools the model may
                 call (see ``llmagent.get_context_tool_instructions``).
             module_context: The seeded context of the module under test: its
-                outline and public API (see ``llmagent._seed_module_context``).
+                outline and public API (see ``llmagent.seed_module_context``),
+                plus the current coverage per callable when ``coverage_context``
+                is set.
             visibility_instructions: Optional prose describing which members of
                 the module the generated tests may call (see
                 ``llmagent.get_visibility_instructions``).
+            one_callable: Whether to ask for tests for a single callable instead
+                of the whole module (``large_language_model.coverage_context``,
+                see ``seed_module_context``).
         """
         self.module_name = module_name
         self.module_path = module_path
         self.tool_instructions = tool_instructions
         self.module_context = module_context
         self.visibility_instructions = visibility_instructions
+        self.one_callable = one_callable
         super().__init__()
 
     def _template_vars(self) -> list[str]:
@@ -63,6 +70,7 @@ class MinimalTestGenerationPrompt(Prompt):
             "tool_instructions",
             "module_context",
             "visibility_instructions",
+            "one_callable",
         ]
 
     def render_request(self) -> RenderedRequest:
@@ -77,4 +85,5 @@ class MinimalTestGenerationPrompt(Prompt):
             tool_instructions=self.tool_instructions,
             module_context=self.module_context,
             visibility_instructions=self.visibility_instructions,
+            one_callable=self.one_callable,
         )

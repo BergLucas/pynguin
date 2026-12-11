@@ -329,9 +329,38 @@ def test_coverage_overview_lists_least_covered_first(toolkit, coverage_snapshot)
     assert "0/2 statements" in out
 
 
-def test_coverage_overview_rejects_other_module(toolkit, coverage_snapshot):
-    _ = coverage_snapshot  # the snapshot only: the answer rejects the wrong module
-    assert "module under test only" in toolkit.get_coverage_overview(module="other.mod")
+def test_coverage_overview_pages_with_skip(toolkit, coverage_snapshot):  # noqa: ARG001
+    # The fake module has 2 callables, so its page is complete...
+    first = toolkit.get_coverage_overview()
+    assert "Callables 1-2 of 2" in first
+    assert "end of the list" in first
+    # ...and paging past it says so instead of inventing entries.
+    assert "no callable beyond position" in toolkit.get_coverage_overview(skip=5)
+
+
+def test_find_symbol_locates_callable(toolkit, coverage_snapshot):  # noqa: ARG001
+    out = toolkit.find_symbol("mul")
+    assert "fakepkg.Calc.mul" in out
+    assert "lines 20-22" in out
+    assert toolkit.find_symbol("nothere").startswith("find_symbol: no callable")
+    assert toolkit.find_symbol("bad name").startswith("find_symbol: invalid")
+
+
+def test_coverage_overview_lists_only_the_module_under_test(
+    toolkit,
+    coverage_snapshot,
+    monkeypatch,
+):
+    _ = coverage_snapshot  # the snapshot only: the tool answers from it
+    monkeypatch.setattr(
+        config.configuration.large_language_model,
+        "context_tools",
+        [config.ContextTool.COVERAGE],
+    )
+    out = toolkit.get_coverage_overview()
+    assert "fakepkg" in out
+    # The tool takes no module argument: coverage exists for the SUT only.
+    assert "unexpected keyword" in toolkit.call("get_coverage_overview", {"module": "x"})
 
 
 def test_function_coverage_marks_uncovered_lines(toolkit, coverage_snapshot):  # noqa: ARG001
@@ -357,4 +386,4 @@ def test_coverage_tools_dispatch(toolkit, coverage_snapshot, monkeypatch):
     # Enabled list governs: the source tool is off here.
     assert toolkit.call("read_module", {}).startswith("error:")
     schemas = {schema["function"]["name"] for schema in toolkit.schemas()}
-    assert schemas == {"get_coverage_overview", "get_function_coverage"}
+    assert schemas == {"get_coverage_overview", "get_function_coverage", "find_symbol"}

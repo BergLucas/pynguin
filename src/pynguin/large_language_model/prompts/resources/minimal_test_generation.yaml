@@ -38,13 +38,13 @@ system_message: |
 user_message_template: |
   ### Task
   {% if one_callable -%}
-  Write a pytest test suite for the Python module `{{ module_name }}`, aiming for 100%
-  statement and branch coverage. The coverage section in the overview shows what the
-  tests written so far (yours included) already cover: work on the LEAST covered
-  callable only, the first entry that still has uncovered statements. Do not rewrite
-  or vary what is already covered; drill into your callable with
-  `get_function_coverage` and write tests that hit exactly its uncovered lines and
-  branch outcomes.
+  Write a pytest test suite for the Python module `{{ module_name }}`. The coverage
+  section in the overview shows what the tests written so far already cover: work on
+  the LEAST covered callable, the first entry that still has uncovered statements.
+  Read exactly that callable with `get_function_coverage` (never its source body,
+  and nothing of the other callables), then write AT MOST 5 focused test functions
+  that hit its uncovered lines and branch outcomes. Do not rewrite what is already
+  covered.
   {% else -%}
   Write a pytest test suite for the Python module `{{ module_name }}`, aiming for 100%
   statement and branch coverage.

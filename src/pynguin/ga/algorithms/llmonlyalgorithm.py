@@ -24,7 +24,7 @@ from pynguin.large_language_model.llmagent import (
     get_importable_module_path,
     get_module_context,
     get_visibility_instructions,
-    seed_module_context,
+    seed_coverage_context,
     target_name,
 )
 from pynguin.large_language_model.parsing.deserializer import outermost_calls
@@ -259,8 +259,11 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
         one_callable = llm_config.coverage_context
         targets = list(targets_map)[: 1 if one_callable else len(targets_map)]
         names = [target_name(gao) for gao in targets]
+        # Tool mode keeps the prompt small: the targets section already names the
+        # callables, so the module section is only the compact coverage page; the
+        # model pulls the rest through the tools.
         tool_mode = one_callable and llm_config.minimal_context_prompt and context_tools_enabled()
-        module_code = seed_module_context() if tool_mode else get_module_context(names)
+        module_code = seed_coverage_context() if tool_mode else get_module_context(names)
         prompt = LLMOnlyIterationPrompt(
             targets,
             module_code,

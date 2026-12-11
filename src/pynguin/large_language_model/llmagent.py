@@ -513,11 +513,18 @@ def get_context_tool_instructions() -> str:
     lines = []
     if "get_coverage_overview" in names:
         lines.extend([
-            "- `get_coverage_overview()` shows what the tests so far cover: module "
-            "totals and per callable (least covered first). Call it FIRST and pick "
-            "the callable that gains the most coverage.",
+            "- `get_coverage_overview()` shows what the tests so far cover: the "
+            "module totals and the 5 LEAST covered callables with their line "
+            "ranges; pass `skip=5` (then 10, ...) for the next page. The first "
+            "page is already in this conversation -- page on only if you run "
+            "out of work.",
             "- `get_function_coverage(symbol='name')` shows that callable's lines "
-            "marked NOT covered, with branch outcomes; write for exactly those.",
+            "marked NOT covered, with branch outcomes; read nothing else of it "
+            "and write for exactly those lines.",
+            "- `find_symbol(name='name')` resolves a (short) callable name to its "
+            "full dotted name, module and line range, across the project "
+            "modules; use it when a name is ambiguous, then pass the answer's "
+            "module to the other tools.",
         ])
     if "read_module" in names:
         lines.extend([
@@ -567,10 +574,26 @@ def seed_module_context() -> str:
     toolkit = ModuleContextTools.for_module_under_test()
     parts = [part for part in (toolkit.get_module_outline(), toolkit.get_api_signatures()) if part]
     if config.configuration.large_language_model.coverage_context:
-        coverage = toolkit.get_coverage_overview()
-        if not coverage.startswith(("No test", "get_coverage_overview:")):
+        coverage = seed_coverage_context()
+        if coverage:
             parts.append(coverage)
     return "\n\n".join(parts)
+
+
+def seed_coverage_context() -> str:
+    """The current coverage overview alone: totals and the least-covered page.
+
+    The follow-up prompts show the targeted callables themselves, so they repeat
+    only this compact section (the outline and API live in the conversation's
+    first message); the model pages and drills in through the tools.
+
+    Returns:
+        The coverage overview, or an empty string when there is none yet.
+    """
+    coverage = ModuleContextTools.for_module_under_test().get_coverage_overview()
+    if coverage.startswith(("No test", "get_coverage_overview:")):
+        return ""
+    return coverage
 
 
 def _tool_message(call_id: str, content: str) -> dict:

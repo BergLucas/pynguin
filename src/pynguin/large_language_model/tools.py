@@ -61,8 +61,12 @@ FULL_READ_MAX_LINES = 400
 MAX_LINE_LEN = 400
 #: Maximum number of symbols a single ``get_docstrings`` call resolves.
 MAX_DOCSTRING_SYMBOLS = 12
-#: Maximum number of callables a single ``get_coverage_overview`` call lists.
-MAX_COVERAGE_OVERVIEW_ENTRIES = 60
+#: Callables a single ``get_coverage_overview`` page lists; the model pages
+#: through the rest with ``skip``.  Kept small on purpose: the same page seeds
+#: the prompt, and every prompt character is re-sent on every tool turn.
+COVERAGE_PAGE = 5
+#: Maximum number of definitions a single ``find_symbol`` call lists.
+MAX_SYMBOL_RESULTS = 20
 
 _MODULE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _SYMBOL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
@@ -144,11 +148,18 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict | list[dict]] = {
         _tool(
             "get_coverage_overview",
             "Show the coverage the current test suite reached: the module totals and "
-            "one line per callable (function, method or constructor) with its "
-            "statement coverage and line range, least covered first. Use it to pick "
-            "which callable increases coverage the most; drill into it with "
+            "a page of callables (function, method or constructor) with their "
+            "statement coverage and start-to-end line range, least covered first "
+            "(5 per page; pass skip=5 for the next page). Use it to pick which "
+            "callable increases coverage the most; drill into it with "
             "get_function_coverage.",
-            {"module": _MODULE_ARG},
+            {
+                "skip": {
+                    "type": "integer",
+                    "description": "Skip this many (already seen) callables; 0 is the "
+                    "least covered page. Page with 5, 10, ...",
+                }
+            },
             [],
         ),
         _tool(
@@ -169,6 +180,16 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict | list[dict]] = {
                 },
             },
             ["symbol"],
+        ),
+        _tool(
+            "find_symbol",
+            "Look up a callable by (short or dotted) name across the module under "
+            "test and the imported project modules: returns every match with its "
+            "full dotted name, defining module and start-to-end source lines. Use "
+            "it when a name is ambiguous or you need another module's definition; "
+            "then pass the answer's module and symbol to the other tools.",
+            {"name": {"type": "string", "description": "Callable name or short name."}},
+            ["name"],
         ),
     ],
     config.ContextTool.SOURCE: _tool(
@@ -592,37 +613,29 @@ class ModuleContextTools:
             )
         return report
 
-    def get_coverage_overview(self, module: str | None = None) -> str:
-        """Shows per-callable coverage, least covered callables first.
+    def get_coverage_overview(self, skip: int = 0) -> str:
+        """Shows per-callable coverage, least covered callables first, one page.
 
         Args:
-            module: The module name; only the module under test has coverage.
+            skip: How many (already seen) callables to skip; 0 is the least
+                covered page.
 
         Returns:
-            The module totals plus one line per callable, or a notice.
+            The module totals plus ``COVERAGE_PAGE`` callables, or a notice.
         """
-        report = self._coverage_report_or_message(module)
+        report = self._coverage_report_or_message(None)
         if isinstance(report, str):
             return report
-        target = self._module
-        lines = self._source_lines(target) if target is not None else None
-        if lines is None:
-            return "get_coverage_overview: no source file available for the module."
-        try:
-            tree = ast.parse("\n".join(lines))
-        except SyntaxError:
-            return "get_coverage_overview: the module source could not be parsed."
-
-        definitions: list[tuple[str, int, int]] = []
-        self._collect_definitions(tree.body, "", definitions)
+        definitions = self._module_definitions()
+        if definitions is None:
+            return "get_coverage_overview: the module source is not readable."
         annotations = report.line_annotations
         entries: list[tuple[float, str]] = []
         for name, start, end in definitions:
-            covered = total = 0
-            for line in annotations:
-                if start <= line.line_no <= end:
-                    total += line.total.existing
-                    covered += line.total.covered
+            covered = sum(
+                line.total.covered for line in annotations if start <= line.line_no <= end
+            )
+            total = sum(line.total.existing for line in annotations if start <= line.line_no <= end)
             ratio = covered / total if total else 0.0
             marker = f"{covered}/{total} statements ({ratio:.0%})"
             entries.append((ratio, f"- {name} (lines {start}-{end}): {marker}"))
@@ -638,13 +651,32 @@ class ModuleContextTools:
         if not entries:
             return header + "\n# the module defines no inspectable callables"
         entries.sort(key=operator.itemgetter(0, 1))
-        shown = [text for _, text in entries[:MAX_COVERAGE_OVERVIEW_ENTRIES]]
-        if len(entries) > len(shown):
-            shown.append(f"- ... {len(entries) - len(shown)} more, all better covered")
+        try:
+            offset = max(0, int(skip))
+        except (TypeError, ValueError):
+            offset = 0
+        page = [text for _, text in entries[offset : offset + COVERAGE_PAGE]]
+        if not page:
+            return header + f"\n# no callable beyond position {offset} ({len(entries)} in total)"
+        rest = len(entries) - offset - len(page)
+        if rest:
+            footer = (
+                f"\n# {rest} more callables, all better covered: "
+                f"call again with skip={offset + COVERAGE_PAGE}"
+            )
+        else:
+            footer = "\n# end of the list"
         return (
-            header + "\nPer callable, least covered first (drill into one with "
-            "get_function_coverage(symbol=...)):\n" + "\n".join(shown)
+            header + f"\nCallables {offset + 1}-{offset + len(page)} of {len(entries)}, "
+            "least covered first (drill into one with "
+            "get_function_coverage(symbol=...)):\n" + "\n".join(page) + footer
         )
+
+    def _module_definitions(self) -> list[tuple[str, int, int]] | None:
+        """The module under test's (qualified name, first, last) definitions."""
+        if self._module is None:
+            return None
+        return self._definitions_of(self._module)
 
     @staticmethod
     def _collect_definitions(
@@ -712,6 +744,65 @@ class ModuleContextTools:
             return f"get_function_coverage: no executable line found inside {symbol!r}"
         return f"# {symbol}, lines {start}-{end} ('NOT' = never executed)\n" + "\n".join(out)
 
+    def find_symbol(self, name: str) -> str:
+        """Lists every callable named ``name`` among the accessible project modules.
+
+        Searches the module under test and the already-imported project modules
+        (the same memory-only rule as the other tools), matching the short name
+        or the dotted name, top-level functions and ``Class.method`` alike.
+
+        Args:
+            name: The callable's (possibly dotted) name.
+
+        Returns:
+            One line per match: full dotted name, module, line range; or a notice.
+        """
+        if not isinstance(name, str) or not _SYMBOL_RE.fullmatch(name):
+            return "find_symbol: invalid name"
+        import types  # noqa: PLC0415
+
+        short = name.rpartition(".")[2] or name
+        modules: list[ModuleType] = [
+            candidate
+            for candidate in ([self._module] if self._module is not None else [])
+            + [
+                m
+                for m in list(sys.modules.values())
+                if isinstance(m, types.ModuleType) and m is not self._module
+            ]
+            if candidate is not None and self._is_accessible(candidate)
+        ]
+        if not modules:
+            return NO_CONTEXT
+        out: list[str] = []
+        for module in modules:
+            definitions = self._definitions_of(module)
+            for dotted, start, end in definitions or []:
+                if dotted in {name, short} or dotted.rpartition(".")[2] == short:
+                    out.append(f"- {module.__name__}.{dotted} (lines {start}-{end})")
+                    if len(out) >= MAX_SYMBOL_RESULTS:
+                        return "\n".join(out) + "\n- ... (more matches suppressed)"
+        if not out:
+            return f"find_symbol: no callable named {name!r} in the accessible modules"
+        return f"# matches for {name!r}\n" + "\n".join(out)
+
+    def _is_accessible(self, module: ModuleType) -> bool:
+        """Whether a module may be searched: the SUT or project code."""
+        return module is self._module or self._is_project_module(module)
+
+    def _definitions_of(self, module: ModuleType) -> list[tuple[str, int, int]] | None:
+        """The (qualified name, first, last) definitions of one module, from its file."""
+        lines = self._source_lines(module)
+        if lines is None:
+            return None
+        try:
+            tree = ast.parse("\n".join(lines))
+        except SyntaxError:
+            return None
+        definitions: list[tuple[str, int, int]] = []
+        self._collect_definitions(tree.body, "", definitions)
+        return definitions
+
     # ------------------------------------------------------------------
     # Dispatch
     # ------------------------------------------------------------------
@@ -743,6 +834,7 @@ class ModuleContextTools:
             "read_module": self.read_module,
             "get_coverage_overview": self.get_coverage_overview,
             "get_function_coverage": self.get_function_coverage,
+            "find_symbol": self.find_symbol,
         }
         enabled = {
             name

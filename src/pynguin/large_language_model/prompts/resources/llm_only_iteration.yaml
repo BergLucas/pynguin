@@ -9,9 +9,9 @@ user_message_template: |
   The pytest tests written so far do not cover all of the module under test.
   {% if one_callable -%}
   Work on the LEAST covered callable below, the first one with uncovered statements:
-  drill into it with `get_function_coverage` and write tests that hit exactly its
-  uncovered lines and branch outcomes. Do not rewrite tests for what is already
-  covered.
+  read it with `get_function_coverage` and write AT MOST 5 focused test functions
+  that hit exactly its uncovered lines and branch outcomes. Do not read anything
+  else and do not rewrite tests for what is already covered.
   {% else -%}
   Write additional tests that exercise the uncovered callables below, covering their
   statements and branches.

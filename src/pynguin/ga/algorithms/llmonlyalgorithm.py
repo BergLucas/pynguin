@@ -120,7 +120,9 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
     * ``ITERATIVE`` starts the same way, then re-queries with the uncovered callables
       and their uncovered goals and problem cards, the coverage so far, the failures of
       the last round and a few existing tests, until the budget is used up or all goals
-      are covered.
+      are covered.  With ``large_language_model.coverage_context`` each round instead
+      targets ONE callable, rotating round-robin over the ``COVERAGE_PAGE`` least
+      covered ones, and asks for at most 5 tests that cover it completely.
 
     The LLM-authored assertions are kept. Every round is one search iteration, so it
     adds a point to the coverage timeline.

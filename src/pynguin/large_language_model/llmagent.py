@@ -347,6 +347,13 @@ def _uncovered_targets_prompt(
 
     Shared by the synchronous and asynchronous queries, so both send the same prompt.
 
+    With ``minimal_context_prompt`` and enabled context tools, the prompt carries the
+    coverage overview instead of the module source and its query runs with the tools
+    attached (``LLMAgent._context_tools_for`` reads ``supports_context_tools``): the
+    model reads a target's uncovered lines with ``get_function_coverage`` rather than
+    being shown the whole module. Without a coverage snapshot yet (the query came
+    before the first report was recorded), it falls back to the module context.
+
     Args:
         gao_coverage_map: Maps callable objects to coverage percentages.
         diagnostics: Optional per-callable diagnosis: uncovered goals and hints on why
@@ -355,14 +362,24 @@ def _uncovered_targets_prompt(
     Returns:
         The prompt for the uncovered targets.
     """
+    llm_config = config.configuration.large_language_model
+    tool_mode = llm_config.minimal_context_prompt and context_tools_enabled()
+    module_code = ""
+    if tool_mode:
+        module_code = seed_coverage_context()
+        tool_mode = bool(module_code)
+    if not module_code:
+        module_code = get_module_context(_target_names(gao_coverage_map))
     return UncoveredTargetsPrompt(
         list(gao_coverage_map.keys()),
-        get_module_context(_target_names(gao_coverage_map)),
+        module_code,
         get_importable_module_path(),
         diagnostics=diagnostics,
         visibility_instructions=get_visibility_instructions(),
-        tests_per_query=config.configuration.large_language_model.tests_per_query,
+        tests_per_query=llm_config.tests_per_query,
         module_alias=get_module_alias(config.configuration.module_name),
+        tool_mode=tool_mode,
+        tool_instructions=get_context_tool_instructions() if tool_mode else "",
     )
 
 

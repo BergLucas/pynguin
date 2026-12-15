@@ -306,6 +306,72 @@ def test_tools_unavailable_when_module_not_imported(monkeypatch):
     assert not context_tools_enabled()
 
 
+def _shapes_callable():
+    from unittest.mock import MagicMock  # noqa: PLC0415
+
+    from pynguin.utils.generic.genericaccessibleobject import (  # noqa: PLC0415
+        GenericFunction,
+    )
+
+    gao = MagicMock(spec=GenericFunction)
+    gao.is_method.return_value = False
+    gao.is_function.return_value = True
+    gao.is_constructor.return_value = False
+    gao.function_name = "f"
+    gao.inferred_signature = "(x)"
+    gao.callable = SimpleNamespace(__qualname__="f")
+    return gao
+
+
+def test_uncovered_targets_prompt_tool_mode_with_coverage(sample_module, monkeypatch):
+    assert sample_module.__name__ == "samplemod"
+    from pynguin.large_language_model.llmagent import (  # noqa: PLC0415
+        LLMAgent,
+    )
+
+    _configure_tools(monkeypatch, list(config.ContextTool))
+    monkeypatch.setattr(
+        "pynguin.large_language_model.llmagent.seed_coverage_context",
+        lambda: "f: 0.0% (lines 5-6 NOT covered)",
+    )
+    prompt = LLMAgent.build_uncovered_targets_prompt({_shapes_callable(): 0.0})
+    # The query attaches the tools and shows the overview instead of the source.
+    assert prompt.supports_context_tools is True
+    assert "NOT covered" in prompt.module_code
+    assert "get_function_coverage" in prompt.tool_instructions
+    assert "return x" not in prompt.build_prompt()
+
+
+def test_uncovered_targets_prompt_falls_back_without_coverage(sample_module, monkeypatch):
+    assert sample_module.__name__ == "samplemod"
+    from pynguin.large_language_model.llmagent import (  # noqa: PLC0415
+        LLMAgent,
+    )
+
+    _configure_tools(monkeypatch, list(config.ContextTool))
+    # The stall query may fire before any coverage report was recorded: the
+    # overview is empty, so the prompt keeps the module source and no tools.
+    # Emulate that directly (the snapshot store is a module global a preceding
+    # test of the suite may already have filled).
+    monkeypatch.setattr("pynguin.large_language_model.llmagent.seed_coverage_context", lambda: "")
+    prompt = LLMAgent.build_uncovered_targets_prompt({_shapes_callable(): 0.0})
+    assert prompt.supports_context_tools is False
+    assert "def f(x)" in prompt.module_code
+
+
+def test_uncovered_targets_prompt_full_without_minimal_flag(sample_module, monkeypatch):
+    assert sample_module.__name__ == "samplemod"
+    from pynguin.large_language_model.llmagent import (  # noqa: PLC0415
+        LLMAgent,
+    )
+
+    _configure_tools(monkeypatch, list(config.ContextTool))
+    monkeypatch.setattr(config.configuration.large_language_model, "minimal_context_prompt", False)
+    prompt = LLMAgent.build_uncovered_targets_prompt({_shapes_callable(): 0.0})
+    assert prompt.supports_context_tools is False
+    assert "def f(x)" in prompt.module_code
+
+
 def test_tool_instructions_list_enabled_tools(sample_module, monkeypatch):
     _configure_tools(monkeypatch, [config.ContextTool.OUTLINE, config.ContextTool.DOCSTRING])
     assert callable(sample_module.f)

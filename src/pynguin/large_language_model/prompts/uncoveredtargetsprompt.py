@@ -34,6 +34,8 @@ class UncoveredTargetsPrompt(Prompt):
         visibility_instructions: str = "",
         tests_per_query: int = 0,
         module_alias: str = "",
+        tool_mode: bool = False,
+        tool_instructions: str = "",
     ):
         """Initializes the prompt.
 
@@ -41,7 +43,9 @@ class UncoveredTargetsPrompt(Prompt):
             callables (list[GenericCallableAccessibleObject]): List of
                 uncovered callables.
             module_path (str): Path to the module.
-            module_code (str): Source code of the module.
+            module_code (str): Source code of the module, or its compact overview
+                (outline, public API and coverage per callable) when ``tool_mode``
+                is set and the query runs with the context tools.
             diagnostics (dict): Optional per-callable diagnosis: the uncovered lines
                 and branch outcomes, and hints on why the callable is uncovered (e.g.
                 never reached, one-sided branch).
@@ -52,6 +56,13 @@ class UncoveredTargetsPrompt(Prompt):
                 particular number.
             module_alias: The name under which the population tests that the
                 diagnostics carry refer to the module under test.
+            tool_mode: Whether the query of this prompt runs with the context tools
+                attached, so ``module_code`` is the overview and the model reads
+                bodies through the tools (``minimal_context_prompt`` and
+                ``coverage_context``).
+            tool_instructions: Prose describing the enabled tools (see
+                ``llmagent.get_context_tool_instructions``); only shown with
+                ``tool_mode``.
         """
         self.callables: list[GenericCallableAccessibleObject] = callables
         self.module_path = module_path
@@ -60,6 +71,8 @@ class UncoveredTargetsPrompt(Prompt):
         self.visibility_instructions = visibility_instructions
         self.tests_per_query = tests_per_query
         self.module_alias = module_alias
+        self.supports_context_tools = tool_mode
+        self.tool_instructions = tool_instructions
         super().__init__()
 
     def _template_vars(self) -> list[str]:
@@ -71,6 +84,8 @@ class UncoveredTargetsPrompt(Prompt):
             "tests_per_query",
             "population_tests",
             "module_alias",
+            "tool_mode",
+            "tool_instructions",
         ]
 
     @property
@@ -143,4 +158,6 @@ class UncoveredTargetsPrompt(Prompt):
             tests_per_query=self.tests_per_query,
             population_tests=self.build_population_tests_section(),
             module_alias=self.module_alias,
+            tool_mode=self.supports_context_tools,
+            tool_instructions=self.tool_instructions,
         )

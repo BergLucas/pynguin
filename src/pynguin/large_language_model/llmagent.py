@@ -748,6 +748,19 @@ class LLMAgent:  # noqa: PLR0904
         if hasattr(self, "_client") and hasattr(self._client, "cancel_all"):
             self._client.cancel_all()
 
+    def set_search_deadline(self, deadline: float | None) -> None:
+        """Set the wall-clock deadline (``time.monotonic``) of the running search.
+
+        The client then clamps every LLM request's timeout to the time left and
+        starts nothing new once the deadline has passed.
+
+        Args:
+            deadline: The ``time.monotonic`` point the search ends at, or *None*
+                to remove a previously set deadline.
+        """
+        if hasattr(self, "_client") and hasattr(self._client, "set_search_deadline"):
+            self._client.set_search_deadline(deadline)
+
     def _sync_usage(self) -> None:
         """Copies the client's cumulative usage into the agent's counters."""
         usage = self._client.get_usage()

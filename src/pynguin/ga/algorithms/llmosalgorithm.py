@@ -175,6 +175,24 @@ def enough_budget_for_llm(stopping_conditions: Iterable[StoppingCondition]) -> b
     return True
 
 
+def search_deadline(stopping_conditions: Iterable[StoppingCondition]) -> float | None:
+    """The ``time.monotonic`` point the search time budget runs out at.
+
+    Args:
+        stopping_conditions: The stopping conditions of the search.
+
+    Returns:
+        The deadline of the maximum search time, or *None* when no such stopping
+        condition is configured.
+    """
+    for stopping_condition in stopping_conditions:
+        if isinstance(stopping_condition, MaxSearchTimeStoppingCondition):
+            return (
+                time.monotonic() + stopping_condition.limit() - stopping_condition.current_value()
+            )
+    return None
+
+
 class _StallTracker:
     """Tracks coverage plateau and stall conditions for LLM interventions."""
 
@@ -826,6 +844,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self._llm_accounting.search_started()
         self.before_search_start()
+        self.model.set_search_deadline(search_deadline(getattr(self, "_stopping_conditions", ())))
         self._number_of_goals = len(self._test_case_fitness_functions)
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
 

@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING
 
 import pynguin.utils.statistics.stats as stat
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm, _GoalsManager
-from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, _StallTracker, _timed
+from pynguin.ga.algorithms.llmosalgorithm import (
+    LLMOSAAlgorithm,
+    _StallTracker,
+    _timed,
+    search_deadline,
+)
 from pynguin.ga.operators.ranking import fast_epsilon_dominance_assignment
 from pynguin.utils.orderedset import OrderedSet
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
@@ -131,6 +136,7 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self._llm_accounting.search_started()
         self.before_search_start()
+        self.model.set_search_deadline(search_deadline(getattr(self, "_stopping_conditions", ())))
         self._goals_manager = _GoalsManager(
             self._test_case_fitness_functions,
             self._archive,

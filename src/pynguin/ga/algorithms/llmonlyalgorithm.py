@@ -18,7 +18,11 @@ import libcst as cst
 import pynguin.configuration as config
 import pynguin.testcase.testcase as tc
 import pynguin.utils.statistics.stats as stat
-from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, describe_failing_tests
+from pynguin.ga.algorithms.llmosalgorithm import (
+    LLMOSAAlgorithm,
+    describe_failing_tests,
+    search_deadline,
+)
 from pynguin.large_language_model.llmagent import (
     context_tools_enabled,
     get_importable_module_path,
@@ -145,6 +149,7 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
 
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self.before_search_start()
+        self.model.set_search_deadline(search_deadline(getattr(self, "_stopping_conditions", ())))
         self._number_of_goals = len(self._test_case_fitness_functions)
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
         self._reset_llm_statistics()

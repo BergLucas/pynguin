@@ -26,6 +26,7 @@ The LLM integration provides AI-assisted test generation capabilities:
 - **LLMClient & OpenAIClient** (`client.py`): Unified API interfaces
   - `LLMClient`: Abstract base client defining request and response tracking interfaces.
   - `OpenAIClient`: Concrete implementation that communicates with OpenAI via the official SDK, implementing unified retries, backoff, timeout limits, and token tracking.
+  - `set_search_deadline(deadline)`: clamps each request's per-attempt timeout to the search's wall-clock deadline (set by the LLM search algorithms from `MaxSearchTimeStoppingCondition`); no new attempt starts once the deadline passed, so a call never runs past the search budget.
 
 - **RenderedRequest** (`request.py`): Request value object
   - Encapsulates the messages array, model, temperature, max_tokens, and stop parameters.

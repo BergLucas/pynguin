@@ -377,6 +377,9 @@ class OpenAIClient(LLMClient):
         self._calls_with_no_python_code = 0
         self._is_cancelled = False
         self._cancel_event = threading.Event()
+        # Wall-clock (``time.monotonic``) deadline of the search, set by the search
+        # algorithm; requests clamp their timeout to it and give up past it.
+        self._search_deadline: float | None = None
         self._logical_queries = 0
         self._endpoint_requests = 0
         self._cache_hits = 0
@@ -516,6 +519,46 @@ class OpenAIClient(LLMClient):
                 "chat_template_kwargs": {"enable_thinking": request.enable_thinking}
             }
         return kwargs
+
+    def set_search_deadline(self, deadline: float | None) -> None:
+        """Set the wall-clock deadline (``time.monotonic``) of the running search.
+
+        Until then, requests clamp their per-attempt timeout to the time left and
+        start no further attempt once it has passed, so an LLM call can no longer
+        keep running after the search budget is used up.
+
+        Args:
+            deadline: The ``time.monotonic`` point the search ends at, or *None*
+                to remove a previously set deadline.
+        """
+        self._search_deadline = deadline
+
+    def _time_to_deadline(self) -> float | None:
+        """Seconds until the search deadline, or *None* when none is set."""
+        deadline = self._search_deadline
+        if deadline is None:
+            return None
+        return deadline - time.monotonic()
+
+    def _clamp_to_deadline(self, timeout: float | None) -> float | None:
+        """Shrink a per-attempt timeout so an attempt never ends past the deadline.
+
+        Returns:
+            The clamped timeout, *None* when no deadline applies or the deadline
+            has passed (the caller checks the deadline itself first), or a
+            negative number when the deadline has passed.
+        """
+        left = self._time_to_deadline()
+        if left is None:
+            return timeout
+        if left <= 0:
+            return -1.0
+        return left if timeout is None else min(timeout, left)
+
+    def _retry_ends_past_deadline(self, wait: float) -> bool:
+        """Whether waiting ``wait`` seconds for a retry would pass the deadline."""
+        left = self._time_to_deadline()
+        return left is not None and wait >= left
 
     def is_timeout_error(self, exc: BaseException) -> bool:
         """Whether an exception raised while sending a request is a timeout.
@@ -711,6 +754,10 @@ class OpenAIClient(LLMClient):
 
         if self._is_cancelled:
             return None
+        left = self._time_to_deadline()
+        if left is not None and left <= 0:
+            _logger.info("Search budget used up; not sending the LLM request.")
+            return None
 
         if (
             cached_only
@@ -742,8 +789,12 @@ class OpenAIClient(LLMClient):
 
         for attempt in range(1, max_attempts + 1):
             start_time = time.perf_counter()
+            attempt_timeout = self._clamp_to_deadline(timeout)
+            if attempt_timeout is not None and attempt_timeout < 0:
+                _logger.info("Search budget used up; giving up the LLM request.")
+                return None
             try:
-                kwargs = self._build_request_kwargs(request, temperature, timeout, seed)
+                kwargs = self._build_request_kwargs(request, temperature, attempt_timeout, seed)
                 if messages is not None:
                     kwargs["messages"] = messages
                 if request.tools:
@@ -795,6 +846,11 @@ class OpenAIClient(LLMClient):
                     timeout=timeout,
                     usage=usage,
                 )
+                if self._retry_ends_past_deadline(wait):
+                    _logger.info(
+                        "Search budget used up; not retrying the LLM request.",
+                    )
+                    return None
                 if self._cancel_event.wait(wait):
                     return None
 
@@ -821,6 +877,10 @@ class OpenAIClient(LLMClient):
             self._logical_queries += 1
 
         if self._is_cancelled:
+            return None
+        left = self._time_to_deadline()
+        if left is not None and left <= 0:
+            _logger.info("Search budget used up; not sending the LLM request.")
             return None
 
         if getattr(config.configuration.large_language_model, "enable_response_caching", False):
@@ -849,8 +909,12 @@ class OpenAIClient(LLMClient):
 
         for attempt in range(1, max_attempts + 1):
             start_time = time.perf_counter()
+            attempt_timeout = self._clamp_to_deadline(timeout)
+            if attempt_timeout is not None and attempt_timeout < 0:
+                _logger.info("Search budget used up; giving up the LLM request.")
+                return None
             try:
-                kwargs = self._build_request_kwargs(request, temperature, timeout, seed)
+                kwargs = self._build_request_kwargs(request, temperature, attempt_timeout, seed)
                 with self._lock:
                     self._endpoint_requests += 1
                 response = await self.async_client.chat.completions.create(**kwargs)
@@ -890,6 +954,11 @@ class OpenAIClient(LLMClient):
                     timeout=timeout,
                     usage=usage,
                 )
+                if self._retry_ends_past_deadline(wait):
+                    _logger.info(
+                        "Search budget used up; not retrying the LLM request.",
+                    )
+                    return None
                 await asyncio.sleep(wait)
 
         return None

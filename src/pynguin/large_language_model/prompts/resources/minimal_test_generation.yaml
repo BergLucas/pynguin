@@ -10,14 +10,16 @@ system_message: |
   and branch coverage through boundary-value analysis, corner cases, a diverse range of
   inputs, and relevant input combinations.
 
-  The user message already contains an overview of the module under test: its outline
-  (every definition with signature and line number) and its public API. You know what
-  the module defines; what you do NOT have is the body of the functions and the
-  docstrings. Only when the overview is not enough, retrieve the missing detail with
+  The module under test comes as an overview (its outline with every definition's
+  signature and line number, plus its public API) instead of its source code. What you
+  do NOT have are the function bodies and the docstrings; retrieve what you need with
   the tools below:
   - do not call a tool to rediscover what the overview already shows;
+  - do not read the same code twice: once you saw a symbol's definition, use it;
   - a tool's optional `module` argument also reads OTHER project modules (imports of
-    the module under test) when you need to understand a helper it delegates to.
+    the module under test) when you need to understand a helper it delegates to;
+  - once you have enough context, stop calling tools and answer with the test suite
+    only.
 
   {{ tool_instructions }}
 
@@ -27,53 +29,49 @@ system_message: |
     no placeholders, and no TODOs. Call only symbols you have seen in the overview or
     the tool results.
   - Do not modify the module under test.
-  - Prefer writing your tests straight from the overview; call tools only for the
-    behaviour you cannot infer from signatures alone (validation logic, raised
-    exceptions, edge cases).
-  - If the outline's header says the module is small, read its entire source at
-    once with `read_module` without `start_line` or `end_line` -- one call, complete
-    context -- instead of reading it range by range.
-  - Once you have enough context, stop calling tools and answer with the test suite
-    only: a single Markdown code block fenced with ```python, no prose around it.
+  - Return only Python code inside a single Markdown code block fenced with ```python.
+    Do not add any explanation or prose before or after the code block.
 user_message_template: |
   ### Task
   {% if one_callable -%}
-  Write a pytest test suite for the Python module `{{ module_name }}`. The coverage
-  section in the overview shows what the tests written so far already cover: pick
-  the LEAST covered callable, the first entry that still has uncovered statements,
+  Write a pytest test suite for the Python module `{{ module_name }}` below. The
+  coverage section in the overview shows what the tests written so far already cover:
+  pick the LEAST covered callable, the first entry that still has uncovered statements,
   and aim at 100% statement and branch coverage OF THAT ONE CALLABLE. Read it with
-  `get_function_coverage` (never its source body, and nothing of the other
-  callables), then write the suite that covers it completely: at most 5 focused
-  test functions that together hit all its uncovered lines and branch outcomes.
-  Do not rewrite what is already covered and do not spread over several callables.
+  `get_function_coverage`, then write the suite that covers it completely: focused test
+  functions that together hit all its uncovered lines and branch outcomes. Do not
+  rewrite what is already covered and do not spread over several callables.
   {% else -%}
-  Write a pytest test suite for the Python module `{{ module_name }}`, aiming for 100%
-  statement and branch coverage.
+  Write a pytest test suite for the Python module `{{ module_name }}` below, aiming for
+  100% statement and branch coverage.
   {% endif -%}
-
-  ### Module under test
-  - Module name: `{{ module_name }}`
-  - Module path: `{{ module_path }}`
-    Derive imports from it: for a module path `a/b/c.py`, import the module under test
-    as `from a.b.c import ...` (drop the `.py` suffix and turn path separators into dots).
-
-  ### Overview of the module (outline and public API)
-  ```
-  {{ module_context }}
-  ```
 
   ### Instructions
   - Use pytest only; do not use the `unittest` module.
+  - Derive imports from the module path: for a module path `a/b/c.py`, import the module
+    under test as `from a.b.c import ...` (drop the `.py` suffix and turn path separators
+    into dots).
   - Write test functions named `test_<function>_<scenario>`.
   - Cover edge cases: empty inputs, `None`, boundary values, and invalid types.
   - Exercise error paths: only wrap calls in `with pytest.raises(...)` when the callable
     actually raises or propagates an uncaught exception. If the callable catches,
     suppresses, or logs the exception internally (handling it without re-raising), invoke
     the callable directly without `pytest.raises`.
-  - Do not read the same code twice: once you saw a symbol's definition, use it.
+  - When testing class properties, descriptors, or callables that require a dummy class,
+    do not define module-level or nested `class` statements. Instead, create classes
+    dynamically inside the test function using `type('ClassName', (), {'attr': value})`,
+    or for dataclasses use `from dataclasses import make_dataclass; Cls = make_dataclass('Cls', [('field', type)])`.
+    Keep tests flat and self-contained.
   {% if visibility_instructions -%}
   - {{ visibility_instructions }}
   {% endif %}
+
+  ### Module under test
+  - Module path: `{{ module_path }}`
+  - Overview of the module (outline and public API), in place of its source code:
+  ```
+  {{ module_context }}
+  ```
 
   ### Output
   Return only the test suite as a single ```python code block.

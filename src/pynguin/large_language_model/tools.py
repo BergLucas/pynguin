@@ -50,21 +50,26 @@ _logger = logging.getLogger(__name__)
 
 #: Lines a ``read_module`` call returns by default when no range is given.
 DEFAULT_LINES = 80
-#: Maximum number of lines a single ``read_module`` call returns.
-MAX_LINES = 150
+#: Maximum number of lines a single ``read_module`` call returns. 400 lines is
+#: roughly 15k characters of context, a comfortable fraction of the 64k-token
+#: context the study's endpoints serve (OLLAMA_CONTEXT_LENGTH).
+MAX_LINES = 400
 #: A module of at most this many lines counts as small: ``read_module`` without a
-#: line range then returns its whole source in one call (about 15k characters of
-#: context at typical line widths, the size of a regular full-context prompt).  A
-#: bigger module has to be read in ranges.
-FULL_READ_MAX_LINES = 400
+#: line range then returns its whole source in one call. 1000 lines is about
+#: 35k characters (~10k tokens) at typical line widths: still half the served
+#: context, and one call replaces the range-by-range reads that used to exhaust
+#: the tool-call budget on modules of 500-1000 lines. A bigger module has to be
+#: read in ranges.
+FULL_READ_MAX_LINES = 1000
 #: Each returned line is truncated to this many characters.
 MAX_LINE_LEN = 400
 #: Maximum number of symbols a single ``get_docstrings`` call resolves.
-MAX_DOCSTRING_SYMBOLS = 12
+MAX_DOCSTRING_SYMBOLS = 24
 #: Callables a single ``get_coverage_overview`` page lists; the model pages
-#: through the rest with ``skip``.  Kept small on purpose: the same page seeds
-#: the prompt, and every prompt character is re-sent on every tool turn.
-COVERAGE_PAGE = 5
+#: through the rest with ``skip``. The same page seeds the prompt, so every
+#: page character is re-sent on every tool turn -- with the 64k-token served
+#: context, 15 entries cost far less than an extra paging round-trip.
+COVERAGE_PAGE = 15
 #: Maximum number of definitions a single ``find_symbol`` call lists.
 MAX_SYMBOL_RESULTS = 20
 
@@ -150,14 +155,16 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict | list[dict]] = {
             "Show the coverage the current test suite reached: the module totals and "
             "a page of callables (function, method or constructor) with their "
             "statement coverage and start-to-end line range, least covered first "
-            "(5 per page; pass skip=5 for the next page). Use it to pick which "
+            f"({COVERAGE_PAGE} per page; pass skip={COVERAGE_PAGE} for the next "
+            "page). Use it to pick which "
             "callable increases coverage the most; drill into it with "
             "get_function_coverage.",
             {
                 "skip": {
                     "type": "integer",
-                    "description": "Skip this many (already seen) callables; 0 is the "
-                    "least covered page. Page with 5, 10, ...",
+                    "description": f"Skip this many (already seen) callables; 0 is the "
+                    f"least covered page. Page with {COVERAGE_PAGE}, "
+                    f"{2 * COVERAGE_PAGE}, ...",
                 }
             },
             [],

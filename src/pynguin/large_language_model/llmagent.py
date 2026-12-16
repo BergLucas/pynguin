@@ -54,7 +54,9 @@ from pynguin.large_language_model.prompts.uncoveredtargetsprompt import (
     UncoveredTargetsPrompt,
 )
 from pynguin.large_language_model.tools import (
+    COVERAGE_PAGE,
     FULL_READ_MAX_LINES,
+    MAX_LINES,
     ModuleContextTools,
     names_for,
 )
@@ -531,10 +533,10 @@ def get_context_tool_instructions() -> str:
     if "get_coverage_overview" in names:
         lines.extend([
             "- `get_coverage_overview()` shows what the tests so far cover: the "
-            "module totals and the 5 LEAST covered callables with their line "
-            "ranges; pass `skip=5` (then 10, ...) for the next page. The first "
-            "page is already in this conversation -- page on only if you run "
-            "out of work.",
+            f"module totals and the {COVERAGE_PAGE} LEAST covered callables with "
+            f"their line ranges; pass `skip={COVERAGE_PAGE}` for the next page. "
+            "The first page is already in this conversation -- page on only if "
+            "you run out of work.",
             "- `get_function_coverage(symbol='name')` shows that callable's lines "
             "marked NOT covered, with branch outcomes; read nothing else of it "
             "and write for exactly those lines.",
@@ -545,9 +547,10 @@ def get_context_tool_instructions() -> str:
         ])
     if "read_module" in names:
         lines.extend([
-            "- `read_module(start_line=N, end_line=M)` reads at most 150 numbered "
-            "source lines of the module under test; target the read with the "
-            "outline's line numbers. Use it for bodies you cannot infer.",
+            "- `read_module(start_line=N, end_line=M)` reads at most "
+            f"{MAX_LINES} numbered source lines of the module under test; target "
+            "the read with the outline's line numbers. Use it for bodies you "
+            "cannot infer.",
             f"- when the outline's header calls the module small (at most "
             f"{FULL_READ_MAX_LINES} lines), read its whole source in one call with "
             "`read_module` without start_line or end_line, instead of several "

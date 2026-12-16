@@ -77,5 +77,5 @@ user_message_template: |
 
   ### Output
   Return only the test suite as a single ```python code block.
-max_tokens: 1500
+max_tokens: 6000
 stop: null

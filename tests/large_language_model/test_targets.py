@@ -4,25 +4,36 @@
 #
 #  SPDX-License-Identifier: MIT
 #
+import inspect
+import sys
 from unittest.mock import MagicMock
 
+import libcst as cst
 import pytest
 
 import pynguin.ga.coveragegoals as bg
+from pynguin.analyses.module import generate_test_cluster
 from pynguin.configuration import ProblemCardType
-from pynguin.instrumentation.tracer import LineMetaData, SubjectProperties
+from pynguin.instrumentation.tracer import CodeObjectMetaData, LineMetaData, SubjectProperties
 from pynguin.large_language_model import targets
 from pynguin.large_language_model.problem_cards import ProblemCard
 from pynguin.large_language_model.targets import (
     TargetDiagnosis,
+    accesses_target,
     collect_uncovered_goals,
     describe,
+    describe_callable,
+    describe_signature,
+    describe_uncovered_code,
     format_goals,
     format_line_numbers,
     goals_by_target,
     goals_of_targets,
+    property_targets,
     source_range,
 )
+from pynguin.testcase.testcase import Statement
+from tests.fixtures.cluster import properties
 
 
 def _line_goal(line_id: int) -> MagicMock:
@@ -138,6 +149,16 @@ def test_describe_lists_goals_then_hints():
     ]
 
 
+def test_describe_ends_with_the_previous_failure():
+    diagnosis = TargetDiagnosis(previous_failure="`x = f()` raised KeyError: 'a'")
+
+    assert bool(diagnosis)
+    assert describe(diagnosis) == [
+        "Your last tests for it all failed: `x = f()` raised KeyError: 'a' -- "
+        "fix this setup instead of repeating it"
+    ]
+
+
 def test_empty_diagnosis_is_falsy():
     assert not TargetDiagnosis()
     assert not TargetDiagnosis(omitted_goals=1)
@@ -195,3 +216,204 @@ def test_format_goals(goals, expected):
 
 def test_diagnosis_with_only_population_tests_is_truthy():
     assert TargetDiagnosis(population_tests=(MagicMock(),))
+
+
+@pytest.fixture
+def property_cluster():
+    return generate_test_cluster("tests.fixtures.cluster.properties")
+
+
+def test_property_targets_lists_getters_and_setters_with_source(property_cluster):
+    found = {(t.method_name, t.accessor) for t in property_targets(property_cluster)}
+    # kelvin_offset's getter is no Python function and thus has no goals to target.
+    assert found == {("fahrenheit", "getter"), ("celsius", "getter"), ("celsius", "setter")}
+
+
+def test_property_targets_have_the_source_range_of_the_accessor(property_cluster):
+    getter = next(t for t in property_targets(property_cluster) if t.method_name == "fahrenheit")
+    lines, start = inspect.getsourcelines(properties.Temperature.fahrenheit.fget)
+    assert source_range(getter) == (start, start + len(lines) - 1)
+
+
+def test_property_targets_skip_classes_without_objects_under_test():
+    cluster = MagicMock()
+    function = MagicMock()
+    function.owner = None
+    cluster.accessible_objects_under_test = [function]
+    assert property_targets(cluster) == []
+
+
+def test_describe_property_getter_and_setter(property_cluster):
+    targets_by_key = {(t.method_name, t.accessor): t for t in property_targets(property_cluster)}
+    getter = targets_by_key["fahrenheit", "getter"]
+    setter = targets_by_key["celsius", "setter"]
+    assert describe_callable(getter) == "the property fahrenheit of class Temperature"
+    assert describe_signature(getter) == (": float (read it as `obj.fahrenheit`, do not call it)")
+    assert describe_callable(setter) == "the setter of the property celsius of class Temperature"
+    assert describe_signature(setter) == " (assign it as `obj.celsius = value: float`)"
+
+
+def test_describe_signature_of_a_method_is_its_inferred_signature():
+    gao = MagicMock()
+    assert describe_signature(gao) == str(gao.inferred_signature)
+
+
+def test_property_target_equality(property_cluster):
+    first = property_targets(property_cluster)
+    second = property_targets(property_cluster)
+    assert first == second
+    assert len({*first, *second}) == len(first)
+    getter, setter = (t for t in first if t.method_name == "celsius")
+    assert getter != setter
+    assert getter != MagicMock()
+    assert "celsius" in repr(getter)
+    assert "getter" in repr(getter)
+
+
+def _statements(*lines: tuple[str, type | None]) -> list[Statement]:
+    statements = []
+    for code, bound_type in lines:
+        node = cst.parse_statement(code)
+        bound = None
+        if isinstance(node, cst.SimpleStatementLine):
+            small = node.body[0]
+            if isinstance(small, cst.Assign) and isinstance(small.targets[0].target, cst.Name):
+                bound = small.targets[0].target.value
+        statements.append(Statement(node=node, bound_variable=bound, bound_type=bound_type))
+    return statements
+
+
+@pytest.mark.parametrize(
+    "code, receiver_type, expected",
+    [
+        ("float_0 = temperature_0.fahrenheit", properties.Temperature, True),
+        ("temperature_0.fahrenheit", properties.Temperature, True),
+        ("float_0 = temperature_0.fahrenheit", None, True),
+        ("float_0 = temperature_0.fahrenheit", int, False),
+        ("float_0 = temperature_0.celsius", properties.Temperature, False),
+        ("temperature_0.fahrenheit = 1.0", properties.Temperature, False),
+        ("assert temperature_0.fahrenheit == 33.8", properties.Temperature, True),
+        ("assert temperature_0.fahrenheit == 33.8", int, False),
+        ("float_0 = round(temperature_0.fahrenheit)", properties.Temperature, True),
+        (
+            "with pytest.raises(ValueError):\n    temperature_0.fahrenheit\n",
+            properties.Temperature,
+            True,
+        ),
+        ("temperature_0.fahrenheit += 1.0", properties.Temperature, True),
+        ("del temperature_0.fahrenheit", properties.Temperature, False),
+    ],
+)
+def test_accesses_target_counts_a_read_of_a_property_getter(
+    property_cluster, code, receiver_type, expected
+):
+    getter = next(t for t in property_targets(property_cluster) if t.method_name == "fahrenheit")
+    statements = _statements(("temperature_0 = Temperature(1.0)", receiver_type), (code, float))
+    assert accesses_target(statements, 1, getter) is expected
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        ("temperature_0.celsius = 1.0", True),
+        ("float_0 = temperature_0.celsius", False),
+        ("assert temperature_0.celsius == 1.0", False),
+        ("temperature_0.celsius += 1.0", True),
+        ("float_0 = temperature_0.celsius = 1.0", True),
+        ("with pytest.raises(ValueError):\n    temperature_0.celsius = -300.0\n", True),
+    ],
+)
+def test_accesses_target_counts_an_assignment_to_a_property_setter(
+    property_cluster, code, expected
+):
+    setter = next(t for t in property_targets(property_cluster) if t.accessor == "setter")
+    statements = _statements(
+        ("temperature_0 = Temperature(1.0)", properties.Temperature), (code, None)
+    )
+    assert accesses_target(statements, 1, setter) is expected
+
+
+def test_accesses_target_compares_the_accessible_of_a_callable():
+    gao = MagicMock()
+    statements = _statements(("int_0 = f()", int))
+    assert not accesses_target(statements, 0, gao)
+    statements[0].accessible = gao
+    assert accesses_target(statements, 0, gao)
+
+
+_UNCOVERED_CODE_MODULE = """\
+def _helper(x):
+    return sorted(x, key=lambda y: -y)
+
+
+class Foo:
+    def __eq__(self, other):
+        return True
+"""
+
+
+def _code_objects_of_module() -> dict[str, CodeObjectMetaData]:
+    module = compile(_UNCOVERED_CODE_MODULE, "module.py", "exec")
+    helper = next(c for c in module.co_consts if getattr(c, "co_name", "") == "_helper")
+    lambda_ = next(c for c in helper.co_consts if getattr(c, "co_name", "") == "<lambda>")
+    foo = next(c for c in module.co_consts if getattr(c, "co_name", "") == "Foo")
+    eq = next(c for c in foo.co_consts if getattr(c, "co_name", "") == "__eq__")
+    parents = {"module": None, "helper": 0, "lambda": 1, "eq": 0}
+    codes = {"module": module, "helper": helper, "lambda": lambda_, "eq": eq}
+    return {
+        name: CodeObjectMetaData(
+            code_object=codes[name],
+            parent_code_object_id=parents[name],
+            cfg=MagicMock(),
+            cdg=MagicMock(),
+        )
+        for name in codes
+    }
+
+
+def test_describe_uncovered_code_groups_goals_by_named_code_object(subject_properties):
+    metas = _code_objects_of_module()
+    for code_object_id, name in enumerate(("module", "helper", "lambda", "eq")):
+        subject_properties.existing_code_objects[code_object_id] = metas[name]
+    subject_properties.existing_lines[10] = LineMetaData(2, "module.py", 2)
+    subject_properties.existing_lines[11] = LineMetaData(0, "module.py", 5)
+    eq_never_called = MagicMock(goal=bg.BranchlessCodeObjectGoal(3))
+    goals = [
+        MagicMock(goal=bg.LineCoverageGoal(2, 10)),  # in the lambda, named after _helper
+        MagicMock(goal=bg.BranchGoal(1, 1, value=False)),  # line 11
+        MagicMock(goal=bg.LineCoverageGoal(0, 11)),
+        eq_never_called,
+        MagicMock(goal=bg.LineCoverageGoal(99, 10)),  # unknown code object
+        MagicMock(goal=None),
+    ]
+
+    result = describe_uncovered_code(goals, subject_properties)
+
+    eq_name = "Foo.__eq__" if sys.version_info >= (3, 11) else "__eq__"
+    assert result == [
+        "- Uncovered code in module-level code\n  - Uncovered lines: 5",
+        "- Uncovered code in `_helper` (line 1)\n  - Uncovered lines: 2"
+        "\n  - Branch outcomes never taken: line 11 (False)",
+        f"- Uncovered code in `{eq_name}` (line 6)\n  - Never executed",
+    ]
+
+
+def test_describe_uncovered_code_leaves_out_goals_of_target_callables(subject_properties):
+    metas = _code_objects_of_module()
+    for code_object_id, name in enumerate(("module", "helper", "lambda", "eq")):
+        subject_properties.existing_code_objects[code_object_id] = metas[name]
+    subject_properties.existing_lines[10] = LineMetaData(2, "module.py", 2)
+    subject_properties.existing_lines[11] = LineMetaData(0, "module.py", 5)
+    goals = [
+        MagicMock(goal=bg.LineCoverageGoal(2, 10)),  # in _helper, lines 1-2
+        MagicMock(goal=bg.LineCoverageGoal(0, 11)),
+        MagicMock(goal=bg.BranchlessCodeObjectGoal(3)),  # Foo.__eq__, lines 5-7
+    ]
+
+    result = describe_uncovered_code(goals, subject_properties, [(1, 2), (6, 7)])
+
+    assert result == ["- Uncovered code in module-level code\n  - Uncovered lines: 5"]
+
+
+def test_describe_uncovered_code_is_empty_without_goals(subject_properties):
+    assert describe_uncovered_code([], subject_properties) == []

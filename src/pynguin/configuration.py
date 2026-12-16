@@ -995,10 +995,18 @@ class TestCreationConfiguration:
     of only modifiers for that type. Expects values in [0, 1]."""
 
     generate_field_statements: bool = False
-    """Whether to discover public fields/properties of analysed classes and emit
-    attribute-access statements (``var_1 = var_0.field``) for them. Off by default
+    """Whether to discover the public plain data attributes of analysed classes and
+    emit attribute-access statements (``var_1 = var_0.field``) for them. Off by default
     because it is new behaviour relative to the class-based representation, where
-    fields only ever entered generation through the LLM subsystem."""
+    fields only ever entered generation through the LLM subsystem. Properties are
+    controlled by ``generate_property_statements``."""
+
+    generate_property_statements: bool = True
+    """Whether to discover the public properties of analysed classes and emit
+    property reads (``var_1 = var_0.prop``) for them. Unlike a plain attribute, a
+    property getter runs code that can have branches; the properties of a class
+    under test are also objects under test, so that the search reads them to cover
+    their getters."""
 
 
 @dataclasses.dataclass
@@ -1392,7 +1400,8 @@ class LLMConfiguration:
 
     context_representation: ContextRepresentation = ContextRepresentation.SOURCE
     """How the module under test is represented in the search-time prompts (seeding,
-    uncovered targets, stall, producer and pool enrichment).  ``SOURCE`` sends the
+    uncovered targets, stall, producer, pool enrichment and LLDynaMOSA's LOGOS
+    escalation).  ``SOURCE`` sends the
     source code, ``SIGNATURES`` only the signatures and first docstring lines, and
     ``STUB`` a ``.pyi``-style stub.  If the source cannot be read, signatures taken
     from the imported module are sent instead."""
@@ -1508,6 +1517,19 @@ class LLMConfiguration:
     during breeding is replaced by a clone of a cached LOGOS seed with mutated primitive
     values.  Re-insertion needs no LLM call."""
 
+    logos_escalation_enabled: bool = False
+    """LLDYNAMOSA only. Whether a stall intervention whose test cases cover no new goal
+    is escalated to LOGOS: for the targeted callables that take a non-primitive
+    argument or receiver, LOGOS builds the objects from LLM setup templates and the
+    assembled test cases join the population.  Reuses ``logos_n_templates`` and
+    ``logos_placeholder_init``.  A callable whose escalation covered no new goal is
+    not escalated again."""
+
+    logos_escalation_max_callables: int = 1
+    """LLDYNAMOSA only. The maximum number of callables escalated to LOGOS per stall
+    intervention, see ``logos_escalation_enabled``.  Escalation runs on the search
+    thread, so this bounds the time one intervention can take."""
+
     max_concurrency: int = 5
     """The maximum number of concurrent LLM requests when using async mode."""
 
@@ -1542,12 +1564,22 @@ class LLMConfiguration:
 
     repair_attempts: int = 0
     """How often an LLM response produced during the search (initial population,
-    uncovered targets, stall queries) is sent back for repair.  A repair is asked for
-    in the same conversation, with the error, when the response cannot be parsed,
+    uncovered targets, stall and continuous-producer queries) is sent back for
+    repair.  A repair is asked for in the same conversation, with the error, when
+    the response cannot be parsed,
     all its statements are dropped, or (where Pynguin executes the LLM tests before
     using them) some of the resulting tests raise or time out; then only those
     tests are sent back.  Repair calls count against the search
     budget.  ``0`` disables repair."""
+
+    llm_target_failure_limit: int = 2
+    """After this many answers in a row to stall or continuous-producer queries
+    whose test cases all failed for a target callable (after their repairs), the
+    target is not queried again until its coverage changes.  The queries of one stall
+    (``llm_queries_per_stall``) count as one answer.  The failure of the last such
+    answer is shown in the next prompt for the target either way.  ``0`` never
+    backs off."""
+
     enrich_constant_pool: bool = False
     """Whether to ask the LLM, once before the search iterations start, for typed
     literals (int, float, str, bytes) that are relevant to the module under test and

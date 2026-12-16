@@ -21,15 +21,17 @@ from libcst.metadata.scope_provider import Assignment
 
 import pynguin.configuration as config
 from pynguin.analyses.constants import EmptyConstantProvider
-from pynguin.analyses.typesystem import Instance, NoneType, TupleType, is_primitive_type
+from pynguin.analyses.typesystem import AnyType, Instance, NoneType, TupleType, is_primitive_type
 from pynguin.large_language_model.generation.type_knowledge_cache import TypeKnowledgeCache
 from pynguin.large_language_model.parsing.template_parser import STFTemplateParser
 from pynguin.large_language_model.parsing.template_validator import STFTemplateValidator
+from pynguin.large_language_model.targets import PropertyTarget
 from pynguin.testcase import literalgen
 from pynguin.testcase.testcase import Statement, TestCase
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
     GenericConstructor,
+    GenericField,
     GenericFunction,
     GenericMethod,
 )
@@ -231,9 +233,66 @@ class TestCaseAssembler:
             and not target_callable.is_classmethod()
         )
 
+    @staticmethod
+    def _collect_mro_required_init_params(
+        owner_type: type,
+        existing_names: set[str],
+    ) -> list[str]:
+        """Collect required keyword-accepting ``__init__`` parameters along the MRO."""
+        skipped_kinds = {
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+            inspect.Parameter.POSITIONAL_ONLY,
+        }
+        collected: list[str] = []
+        seen = set(existing_names)
+        for base in owner_type.__mro__[1:]:
+            if base is object:
+                break
+            base_init = getattr(base, "__init__", None)
+            if not callable(base_init):
+                continue
+            try:
+                base_sig = inspect.signature(base_init)
+            except (ValueError, TypeError):
+                continue
+            for p_name, param in base_sig.parameters.items():
+                if p_name == "self" or param.kind in skipped_kinds:
+                    continue
+                if param.default is inspect.Parameter.empty and p_name not in seen:
+                    collected.append(p_name)
+                    seen.add(p_name)
+            if not any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in base_sig.parameters.values()
+            ):
+                break
+        return collected
+
     def _get_setup_parameters(self, target_callable: GenericCallableAccessibleObject) -> dict:
-        """Add the receiver locally without changing Pynguin's inferred signature."""
-        parameters = dict(target_callable.inferred_signature.original_parameters)
+        """Add the receiver locally without changing Pynguin's inferred signature.
+
+        Skips variadic parameters (``*args`` / ``**kwargs``) from literal parameter
+        binding. For constructors accepting ``**kwargs``, walks the owner class MRO
+        to collect any required parameters from parent ``__init__`` methods that are
+        not already declared in the child signature.
+        """
+        variadic_kinds = {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}
+        sig_params = self._get_signature_parameters(target_callable)
+        parameters = {
+            k: v
+            for k, v in target_callable.inferred_signature.original_parameters.items()
+            if k not in sig_params or sig_params[k].kind not in variadic_kinds
+        }
+        has_var_keyword = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        if isinstance(target_callable, GenericConstructor) and has_var_keyword:
+            owner_type = (
+                target_callable.owner.raw_type if target_callable.owner is not None else None
+            )
+            if isinstance(owner_type, type):
+                for p_name in self._collect_mro_required_init_params(
+                    owner_type, set(parameters) | set(sig_params)
+                ):
+                    parameters[p_name] = AnyType()
         if isinstance(target_callable, GenericMethod) and self._requires_receiver(target_callable):
             receiver_type = target_callable.instantiated_owner or Instance(target_callable.owner)
             parameters = {
@@ -241,6 +300,40 @@ class TestCaseAssembler:
                 **{k: v for k, v in parameters.items() if k != "self"},
             }
         return parameters
+
+    def can_assemble(self, target_callable: GenericCallableAccessibleObject) -> bool:
+        """Whether the assembled test cases can call the callable.
+
+        A module-level function is called by its name, so the name must be a valid
+        identifier.
+
+        Args:
+            target_callable: The callable.
+
+        Returns:
+            False for a function without an importable name, True otherwise.
+        """
+        return (
+            not isinstance(target_callable, GenericFunction)
+            or self._importable_function_name(target_callable) is not None
+        )
+
+    def needs_object_setup(self, target_callable: GenericCallableAccessibleObject) -> bool:
+        """Whether calling the callable needs an object that LOGOS builds from a template.
+
+        That is the case for an instance-method receiver and for every parameter that
+        is not a primitive with a known initial value.
+
+        Args:
+            target_callable: The callable.
+
+        Returns:
+            True if at least one setup parameter needs a template.
+        """
+        return any(
+            not self._is_injectable_primitive(param_type)
+            for param_type in self._get_setup_parameters(target_callable).values()
+        )
 
     def _receiver_context(
         self, param_name: str, target_callable: GenericCallableAccessibleObject
@@ -285,10 +378,7 @@ class TestCaseAssembler:
         Returns:
             A list of constructed and validated TestCase objects.
         """
-        if (
-            isinstance(target_callable, GenericFunction)
-            and self._importable_function_name(target_callable) is None
-        ):
+        if isinstance(target_callable, GenericFunction) and not self.can_assemble(target_callable):
             _logger.warning(
                 "Skipping LOGOS template generation for non-importable function name %r.",
                 target_callable.function_name,
@@ -1167,6 +1257,8 @@ class TestCaseAssembler:
         test_case: TestCase,
     ) -> Statement | None:
         """Creates the final method/function call statement."""
+        if isinstance(target_callable, PropertyTarget):
+            return self._create_property_access_statement(target_callable, param_vars, test_case)
         module_alias = get_module_alias(config.configuration.module_name)
         receiver_var = param_vars.get("self")
 
@@ -1207,6 +1299,62 @@ class TestCaseAssembler:
             bound_variable=result_var,
             bound_type=raw_type,
             accessible=target_callable,
+        )
+
+    def _create_property_access_statement(
+        self,
+        target: PropertyTarget,
+        param_vars: dict[str, str],
+        test_case: TestCase,
+    ) -> Statement | None:
+        """Creates the final statement for a property: a read or an assignment.
+
+        A property accessor is not called: ``x = obj.p`` runs the getter and
+        ``obj.p = value`` the setter. The read is bound to the property as a field,
+        so that mutation changes it like a field read instead of replacing it with
+        a literal of the property's type; the assignment is bound to nothing.
+
+        Args:
+            target: The property target.
+            param_vars: The variables of the receiver and, for a setter, the value.
+            test_case: The test case the statement is appended to.
+
+        Returns:
+            The statement, or None if the receiver or the value is missing.
+        """
+        receiver_var = param_vars.get("self")
+        if not receiver_var:
+            return None
+        attribute = cst.Attribute(value=cst.Name(receiver_var), attr=cst.Name(target.method_name))
+        if target.accessor == "getter":
+            result_var = test_case.next_var_name()
+            return Statement(
+                node=cst.SimpleStatementLine(
+                    body=[
+                        cst.Assign(
+                            targets=[cst.AssignTarget(target=cst.Name(result_var))],
+                            value=attribute,
+                        )
+                    ]
+                ),
+                bound_variable=result_var,
+                bound_type=self._extract_raw_type(target.generated_type()),
+                accessible=GenericField(target.owner, target.method_name, target.generated_type()),
+            )
+        value_var = next(
+            (variable for name, variable in param_vars.items() if name != "self"), None
+        )
+        if value_var is None:
+            return None
+        return Statement(
+            node=cst.SimpleStatementLine(
+                body=[
+                    cst.Assign(
+                        targets=[cst.AssignTarget(target=attribute)],
+                        value=cst.Name(value_var),
+                    )
+                ]
+            )
         )
 
     def _extract_raw_type(self, proper_type: Any) -> type | None:

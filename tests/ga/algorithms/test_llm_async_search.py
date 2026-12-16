@@ -37,6 +37,18 @@ def _mock_targets_prompt():
 
 
 @pytest.fixture(autouse=True)
+def _treat_llm_tests_as_working():
+    # The tests check the scheduling of the queries with stand-in test cases, which
+    # cannot be executed: every test case of an answer counts as working.
+    with patch.object(
+        LLMOSAAlgorithm,
+        "_filter_working_test_cases",
+        lambda _self, chromosomes: list(chromosomes),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _mock_require_api_key():
     with patch("pynguin.large_language_model.client.require_api_key") as mock:
         mock.return_value = MagicMock()
@@ -302,7 +314,7 @@ def test_async_mode_never_blocks_the_caller(monkeypatch):
     assert algorithm._llm_query_strategy.blocked_seconds == 0.0
 
 
-def _initial_targeting_algorithm(monkeypatch, mode, query_seconds=0.0):
+def _initial_targeting_algorithm(monkeypatch, mode, query_seconds=0.0, answer_allowed=None):
     monkeypatch.setattr(config.configuration.large_language_model, "llm_mode", mode)
     monkeypatch.setattr(
         config.configuration.large_language_model, "call_llm_for_uncovered_targets", True
@@ -317,6 +329,8 @@ def _initial_targeting_algorithm(monkeypatch, mode, query_seconds=0.0):
 
     def query_targets(*_args, **_kwargs):
         time.sleep(query_seconds)
+        if answer_allowed is not None:
+            assert answer_allowed.wait(timeout=30)
         return LLMGeneration(chromosomes=[llm_chromosome])
 
     algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.5}, {}))
@@ -338,8 +352,11 @@ def test_initial_llm_query_in_sync_mode_counts_towards_blocking_time(monkeypatch
 
 
 def test_initial_llm_query_in_async_mode_is_integrated_by_poll(monkeypatch):
+    # The query answers only once the test allows it, so that it is certainly still
+    # running when the test checks that the search did not wait for it.
+    answer_allowed = threading.Event()
     algorithm, llm_chromosome = _initial_targeting_algorithm(
-        monkeypatch, LLMMode.ASYNC, query_seconds=0.05
+        monkeypatch, LLMMode.ASYNC, answer_allowed=answer_allowed
     )
 
     with patch("pynguin.ga.algorithms.lldynamosaalgorithm.stat") as mock_stat:
@@ -351,6 +368,7 @@ def test_initial_llm_query_in_async_mode_is_integrated_by_poll(monkeypatch):
     tracked = [call.args[0] for call in mock_stat.track_output_variable.call_args_list]
     assert RuntimeVariable.CoverageAfterLLMCall not in tracked
 
+    answer_allowed.set()
     timeout = time.time() + 5.0
     while algorithm._llm_query_strategy.is_in_progress() and time.time() < timeout:
         time.sleep(0.01)

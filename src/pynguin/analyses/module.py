@@ -1866,6 +1866,7 @@ def __analyse_class(
         type_info=type_info,
         type_inference_provider=type_inference_provider,
         test_cluster=test_cluster,
+        add_to_test=add_to_test,
     )
 
 
@@ -1874,6 +1875,7 @@ def __analyse_fields(
     type_info: TypeInfo,
     type_inference_provider: InferenceProvider,
     test_cluster: ModuleTestCluster,
+    add_to_test: bool = False,
 ) -> None:
     """Discover public fields/properties of a class and register them.
 
@@ -1884,36 +1886,53 @@ def __analyse_fields(
     getter's return annotation as the field type; plain data attributes use the
     runtime type of their value.
 
-    Gated behind ``test_creation.generate_field_statements``;
-    when disabled this is a no-op.
+    Properties of a class under test are also registered as accessible objects
+    under test, so that the search reads them just to cover their getter.
+
+    Properties are gated behind ``test_creation.generate_property_statements``,
+    plain data attributes behind ``test_creation.generate_field_statements``.
 
     Args:
         type_info: The type whose fields are analysed.
         type_inference_provider: The provider for type inference.
         test_cluster: The test cluster to register the fields with.
+        add_to_test: Whether the class is under test.
     """
-    if not config.configuration.test_creation.generate_field_statements:
-        return
+    test_creation = config.configuration.test_creation
+    with_fields = test_creation.generate_field_statements
+    with_properties = test_creation.generate_property_statements
     raw_type = type_info.raw_type
-    if not isinstance(raw_type, type):
+    if not (with_fields or with_properties) or not isinstance(raw_type, type):
         return
     for name, value in vars(raw_type).items():
         if name.startswith("_") or name in IGNORED_SYMBOLS:
             continue
         field_type: ProperType
-        if isinstance(value, property):
-            if value.fget is None:
+        is_property = isinstance(value, property)
+        if is_property:
+            if not with_properties or value.fget is None:
                 continue
-            field_type = test_cluster.type_system.infer_type_info(
-                value.fget, type_inference_provider=type_inference_provider
-            ).return_type
-        elif callable(value) or isinstance(value, (classmethod, staticmethod)):
+            if isinstance(value.fget, types.FunctionType):
+                field_type = test_cluster.type_system.infer_type_info(
+                    value.fget, type_inference_provider=type_inference_provider
+                ).return_type
+            else:
+                # E.g., ``property(operator.attrgetter(...))`` has no signature.
+                field_type = ANY
+        elif not with_fields or callable(value) or isinstance(value, (classmethod, staticmethod)):
             continue
         else:
             field_type = test_cluster.type_system.convert_type_hint(type(value))
         field = GenericField(type_info, name, field_type)
         test_cluster.add_generator(field)
         test_cluster.add_modifier(type_info, field)
+        if add_to_test and is_property:
+            test_cluster.add_accessible_object_under_test(
+                field,
+                CallableData(
+                    accessible=field, tree=None, description=None, cyclomatic_complexity=None
+                ),
+            )
 
 
 # Some symbols are not interesting for us.
@@ -2345,6 +2364,50 @@ def _class_has_python_code(cls: type) -> bool:
     return False
 
 
+def _is_known_pure_python_element(element: Any, module: ModuleType) -> bool:
+    """Check if an element is pure Python without reading its source.
+
+    Args:
+        element: The member to inspect
+        module: The enclosing module
+
+    Returns:
+        True if the element is a Python function, a class with a Python method, or a
+        heap type that the Python source module of ``module`` defines
+    """
+    if isinstance(getattr(element, "__code__", None), types.CodeType):
+        return True
+    if not inspect.isclass(element):
+        return False
+    if _class_has_python_code(element):
+        return True
+    if not getattr(element, "__flags__", 0) & (1 << 9):
+        return False
+    # Looked up in the module's namespace, so that a module ``__getattr__`` never runs.
+    if vars(module).get(getattr(element, "__name__", "")) is not element:
+        return False
+    module_file = getattr(module, "__file__", "")
+    return bool(module_file) and Path(module_file).suffix not in {".so", ".pyd", ".dylib"}
+
+
+def _is_known_pure_python_element_safely(element: Any, module: ModuleType) -> bool:
+    """Like ``_is_known_pure_python_element``, but False if probing the element fails.
+
+    Probing attributes can run arbitrary code, e.g., of lazy objects or metaclasses.
+
+    Args:
+        element: The member to inspect
+        module: The enclosing module
+
+    Returns:
+        True if the element is known to be pure Python, False otherwise or on errors
+    """
+    try:
+        return _is_known_pure_python_element(element, module)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _is_pure_python_element(element: Any, module: ModuleType, error: Exception) -> bool:
     """Check if an element is pure Python despite inspect.getsource failing.
 
@@ -2356,19 +2419,16 @@ def _is_pure_python_element(element: Any, module: ModuleType, error: Exception) 
     Returns:
         True if the element is known to be pure Python, False otherwise
     """
-    if isinstance(getattr(element, "__code__", None), types.CodeType):
+    if _is_known_pure_python_element_safely(element, module):
         return True
     if not inspect.isclass(element):
         return False
-    if _class_has_python_code(element):
+    if (
+        bool(getattr(element, "__flags__", 0) & (1 << 9))
+        and isinstance(error, OSError)
+        and "could not find class definition" in str(error)
+    ):
         return True
-    if bool(getattr(element, "__flags__", 0) & (1 << 9)):
-        if getattr(module, getattr(element, "__name__", ""), None) is element:
-            module_file = getattr(module, "__file__", "")
-            if module_file and Path(module_file).suffix not in {".so", ".pyd", ".dylib"}:
-                return True
-        if isinstance(error, OSError) and "could not find class definition" in str(error):
-            return True
     class_file = _get_class_defining_file(element)
     return bool(class_file and _is_same_file(class_file, getattr(module, "__file__", None)))
 
@@ -2540,6 +2600,10 @@ def __check_c_modules(
     # iteration" while iterating the live ``__dict__``.
     for element in list(vars(module).values()):
         if callable(element) or inspect.isclass(element):
+            # Checked before reading the source, which parses the whole file for
+            # every class before Python 3.13.
+            if _is_known_pure_python_element_safely(element, module):
+                continue
             try:
                 inspect.getsource(element)
                 # Source is available => likely pure Python.

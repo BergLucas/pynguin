@@ -11,14 +11,22 @@ from unittest.mock import MagicMock
 
 import libcst as cst
 import pytest
+from tests.fixtures.cluster.properties import Temperature
 
 import pynguin.configuration as config
-from pynguin.analyses.typesystem import ANY, Instance, TypeInfo, TypeSystem
+from pynguin.analyses.constants import EmptyConstantProvider
+from pynguin.analyses.module import generate_test_cluster
+from pynguin.analyses.typesystem import ANY, InferredSignature, Instance, TypeInfo, TypeSystem
+from pynguin.ga.operators.mutation import TestCaseMutation
+from pynguin.ga.testcasechromosome import TestCaseChromosome
 from pynguin.large_language_model.assembly.test_case_assembler import TestCaseAssembler
 from pynguin.large_language_model.parsing.template_validator import ValidationResult
-from pynguin.testcase.testcase import UNTRACKED_LLM_LINEAGE, TestCase
+from pynguin.large_language_model.targets import property_targets
+from pynguin.testcase.testcase import UNTRACKED_LLM_LINEAGE, Statement, TestCase
+from pynguin.testcase.testfactory import TestFactory
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericConstructor,
+    GenericField,
     GenericFunction,
     GenericMethod,
 )
@@ -221,6 +229,21 @@ def test_nonimportable_function_is_skipped_before_generation(assembler: TestCase
     target.function_name = "<lambda>"
     assert assembler.assemble_test_cases(target, "source", "module.py") == []
     assembler.template_manager.get_or_generate_template.assert_not_called()
+
+
+@pytest.mark.parametrize(("name", "expected"), [("<lambda>", False), ("target", True)])
+def test_can_assemble_requires_importable_function_name(
+    assembler: TestCaseAssembler, name: str, *, expected: bool
+) -> None:
+    """A function is callable from an assembled test case only by a valid name."""
+    target = MagicMock(spec=GenericFunction)
+    target.function_name = name
+    assert assembler.can_assemble(target) is expected
+
+
+def test_can_assemble_methods(receiver_assembler) -> None:
+    """Methods are called through their receiver, whatever their name."""
+    assert receiver_assembler.can_assemble(_receiver_method("instance"))
 
 
 class RequiredReceiver:
@@ -1158,3 +1181,148 @@ def test_assembled_test_cases_are_marked_llm_derived(
     assert all(
         statement.llm_lineage == UNTRACKED_LLM_LINEAGE for statement in test_case.statements()
     )
+
+
+@pytest.mark.parametrize(
+    ("parameters", "expected"),
+    [
+        ({}, False),
+        ({"count": Instance(TypeInfo(int)), "name": Instance(TypeInfo(str))}, False),
+        ({"count": Instance(TypeInfo(int)), "values": Instance(TypeInfo(list))}, True),
+        ({"value": ANY}, True),
+    ],
+)
+def test_needs_object_setup_for_functions(
+    assembler: TestCaseAssembler, parameters: dict, *, expected: bool
+) -> None:
+    """Only parameters without a primitive initial value need a LOGOS template."""
+    target = _function_argument_target(_ordinary_target)
+    target.inferred_signature.original_parameters = parameters
+    assert assembler.needs_object_setup(target) is expected
+
+
+@pytest.mark.parametrize(("kind", "expected"), [("instance", True), ("static", False)])
+def test_needs_object_setup_for_receiver(receiver_assembler, kind: str, *, expected: bool) -> None:
+    """An instance-method receiver needs a template, a static method's owner does not."""
+    assert receiver_assembler.needs_object_setup(_receiver_method(kind)) is expected
+
+
+def test_setup_parameters_skip_variadic_and_collect_mro_required_init_params(
+    assembler: TestCaseAssembler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skips *args/**kwargs and collects required parent __init__ params along MRO."""
+
+    class BaseStream:
+        def __init__(self, msg, with_headers="yes"):
+            self.msg = msg
+            self.with_headers = with_headers
+
+    class EncodedStream(BaseStream):
+        def __init__(self, env="default", *args, **kwargs):
+            super().__init__(**kwargs)
+            self.env = env
+            self.args = args
+
+    inferred = InferredSignature(
+        signature=inspect.signature(EncodedStream.__init__),
+        original_parameters={
+            "env": Instance(TypeInfo(str)),
+            "args": ANY,
+            "kwargs": ANY,
+        },
+        original_return_type=Instance(TypeInfo(EncodedStream)),
+        type_system=assembler.test_cluster.type_system,
+    )
+    target = GenericConstructor(owner=TypeInfo(EncodedStream), inferred_signature=inferred)
+
+    params = assembler._get_setup_parameters(target)
+    assert "args" not in params
+    assert "kwargs" not in params
+    assert "env" in params
+    assert "msg" in params
+    assert "with_headers" not in params
+
+    result, _ = _execute_target_statement(
+        assembler,
+        target,
+        {"msg": "msg_0"},
+        {"sut": SimpleNamespace(EncodedStream=EncodedStream), "msg_0": "hello"},
+        monkeypatch,
+    )
+    assert isinstance(result, EncodedStream)
+    assert result.msg == "hello"
+    assert result.env == "default"
+    assert result.with_headers == "yes"
+
+
+def _property_target(name, accessor):
+    cluster = generate_test_cluster("tests.fixtures.cluster.properties")
+    return next(
+        target
+        for target in property_targets(cluster)
+        if target.method_name == name and target.accessor == accessor
+    )
+
+
+def test_property_getter_is_read_not_called(assembler, monkeypatch):
+    """LOGOS reads a property instead of calling its getter (#359)."""
+    target = _property_target("fahrenheit", "getter")
+    receiver = Temperature(100.0)
+
+    result, code = _execute_target_statement(
+        assembler, target, {"self": "temperature_0"}, {"temperature_0": receiver}, monkeypatch
+    )
+
+    assert code.strip().endswith("= temperature_0.fahrenheit")
+    assert result == pytest.approx(212.0)
+    assert assembler.needs_object_setup(target)
+
+
+def test_property_read_is_mutated_as_a_field_read(assembler, monkeypatch):
+    """Mutating the LOGOS read of a property keeps it a read, not a literal (#359)."""
+    monkeypatch.setattr(
+        config.configuration.search_algorithm, "change_statement_type_probability", 0.0
+    )
+    cluster = generate_test_cluster("tests.fixtures.cluster.properties")
+    target = _property_target("fahrenheit", "getter")
+    test_case = TestCase()
+    test_case.add_statement(
+        Statement(node=cst.parse_statement("temperature_0 = 0"), bound_variable="temperature_0")
+    )
+    statement = assembler._create_target_call_statement(
+        target, {"self": "temperature_0"}, test_case
+    )
+    assert statement is not None
+    test_case.add_statement(statement)
+    assert isinstance(statement.accessible, GenericField)
+    assert statement.accessible.field == "fahrenheit"
+
+    chromosome = TestCaseChromosome(test_case, TestFactory(cluster, EmptyConstantProvider()))
+    for _ in range(20):
+        TestCaseMutation()._mutate_statement(chromosome, 1, test_case.get_statement(1))
+        mutated = test_case.get_statement(1).node.body[0]
+        assert isinstance(mutated, cst.Assign)
+        assert isinstance(mutated.value, cst.Attribute)
+
+
+def test_property_setter_is_assigned_not_called(assembler):
+    """LOGOS assigns a property instead of calling its setter (#359)."""
+    target = _property_target("celsius", "setter")
+    receiver = Temperature(0.0)
+
+    statement = assembler._create_target_call_statement(
+        target, {"self": "temperature_0", "value": "float_0"}, TestCase()
+    )
+
+    assert statement is not None
+    code = cst.Module([statement.node]).code
+    assert code.strip() == "temperature_0.celsius = float_0"
+    assert statement.accessible is None
+    exec(compile(code, "<setter-test>", "exec"), {"temperature_0": receiver, "float_0": 5.0})  # noqa: S102
+    assert receiver.celsius == pytest.approx(5.0)
+
+
+def test_property_access_needs_a_receiver(assembler):
+    target = _property_target("fahrenheit", "getter")
+
+    assert assembler._create_target_call_statement(target, {}, TestCase()) is None

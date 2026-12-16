@@ -41,8 +41,9 @@ The LLM integration provides AI-assisted test generation capabilities:
     (signatures, value-free class attributes and first docstring lines) or `STUB` (a `.pyi` next to the module, a typeshed
     stub, or one generated from the source). Falls back to runtime signatures if the source
     cannot be read.
-  - Used by seeding, uncovered-targets/stall/producer and pool-enrichment prompts through
-    `llmagent.get_module_context()`; other prompts use `get_module_source_code()`.
+  - Used by seeding, uncovered-targets/stall/producer, pool-enrichment and LLDynaMOSA's
+    LOGOS escalation prompts through `llmagent.get_module_context()`; other prompts,
+    including LOGOS-DynaMOSA's, use `get_module_source_code()`.
   - A context over `max_context_chars` is reduced in stages: strip comments, replace
     non-target then all function bodies by `...`, truncate.
 
@@ -64,6 +65,23 @@ The LLM integration provides AI-assisted test generation capabilities:
   - Search-time calls go through `LLMTestCaseHandler.generate_chromosomes`, which parses the
     response, records the deserialisation result and, with `repair_attempts > 0`, asks for a
     repair in the same conversation (`ConversationRepairPrompt`).
+- **Stall/producer answers** (`LLMOSAAlgorithm._execute_answer`): their tests are executed
+  on the search thread when they arrive (the tracer is single-threaded); failing ones are
+  repaired in their own conversation (`repair_attempts`), the repair call running in the
+  background as a `CallPurpose.REPAIR` query. The calls of one query form one `_Answer`,
+  which counts once for its targets when its last repair ends; a stall's follow-up
+  (`_after_stall_result`, e.g. LOGOS escalation) and its back-off check wait for it, and the next stall query waits for that check. Counters: `LLM{Producer,Stall}TestsFailing`,
+  `...RepairCalls`, `...TestsRepaired`. A producer answer that worked but covered no new goal
+  (judged once its repairs ended) makes the producer skip its targets until the coverage
+  changes, so it asks for the next targets.
+- **Uncovered code** (`targets.describe_uncovered_code`): when no target callable or property
+  has an uncovered goal left, stall and producer queries ask with an `LLMOnlyIterationPrompt`
+  whose `uncovered_code` lists the remaining goals per function (private helpers, special
+  methods, nested functions, module-level code), to be reached through the callable API.
+- **Target failures** (`target_failures.py`): `TargetFailureMemory` keeps the failure of the
+  last all-failing answer per target (shown as `TargetDiagnosis.previous_failure` in the
+  next prompt) and backs off a target after `llm_target_failure_limit` such answers in a
+  row until its coverage changes (`LLMTargetsBackedOffFailing`).
 - **Population tests** (`population_tests.py`): tests of the search an uncovered-targets
   prompt shows in its `### Existing tests` section, for the LLM to extend or vary.
   - `select_population_tests()`: with `prompt_population_tests` > 0, ranks population and

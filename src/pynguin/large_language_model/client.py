@@ -677,7 +677,26 @@ class OpenAIClient(LLMClient):
             usage.retries += 1
         return wait
 
-    def send(
+    def _wait_before_retry(self, seconds: float) -> bool:
+        """Waits the back-off before the next attempt of a synchronous request.
+
+        Args:
+            seconds: The back-off to wait.
+
+        Returns:
+            True if ``cancel_all`` ended the wait early.
+        """
+        return self._cancel_event.wait(seconds)
+
+    async def _wait_before_retry_async(self, seconds: float) -> None:
+        """Waits the back-off before the next attempt of an asynchronous request.
+
+        Args:
+            seconds: The back-off to wait.
+        """
+        await asyncio.sleep(seconds)
+
+    def send(  # noqa: C901
         self,
         request: RenderedRequest,
         timeout: float | None = None,
@@ -851,7 +870,7 @@ class OpenAIClient(LLMClient):
                         "Search budget used up; not retrying the LLM request.",
                     )
                     return None
-                if self._cancel_event.wait(wait):
+                if self._wait_before_retry(wait):
                     return None
 
         return None
@@ -959,7 +978,7 @@ class OpenAIClient(LLMClient):
                         "Search budget used up; not retrying the LLM request.",
                     )
                     return None
-                await asyncio.sleep(wait)
+                await self._wait_before_retry_async(wait)
 
         return None
 

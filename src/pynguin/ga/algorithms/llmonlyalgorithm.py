@@ -34,7 +34,6 @@ from pynguin.large_language_model.llmagent import (
 from pynguin.large_language_model.parsing.deserializer import outermost_calls
 from pynguin.large_language_model.prompts.llmonlyiterationprompt import LLMOnlyIterationPrompt
 from pynguin.large_language_model.targets import goals_of_targets, source_range
-from pynguin.large_language_model.tools import COVERAGE_PAGE
 from pynguin.large_language_model.tracing import CallPurpose
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
@@ -124,9 +123,9 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
     * ``ITERATIVE`` starts the same way, then re-queries with the uncovered callables
       and their uncovered goals and problem cards, the coverage so far, the failures of
       the last round and a few existing tests, until the budget is used up or all goals
-      are covered.  With ``large_language_model.coverage_context`` each round instead
-      targets ONE callable, rotating round-robin over the ``COVERAGE_PAGE`` least
-      covered ones, and asks for at most 5 tests that cover it completely.
+      are covered.  With ``large_language_model.coverage_context`` the follow-up
+      prompts carry the compact coverage page instead of the module source, and the
+      context tools (when enabled) let the model choose what to read next.
 
     The LLM-authored assertions are kept. Every round is one search iteration, so it
     adds a point to the coverage timeline.
@@ -262,22 +261,16 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
         cards = [card for diagnosis in diagnostics.values() for card in diagnosis.cards]
         self._problem_cards.mark_published(cards)
         llm_config = config.configuration.large_language_model
-        # coverage_context: one callable per round, rotating over the least
-        # covered page.  Always taking the single least covered one wedges the
-        # run on it while its goals stay out of reach (measured: 30 rounds on
-        # one dunder method, coverage flat); the round-robin spends the budget
-        # across the whole page instead.
-        one_callable = llm_config.coverage_context
-        if one_callable:
-            page = list(targets_map)[:COVERAGE_PAGE]
-            targets = [page[self._iterations % len(page)]]
-        else:
-            targets = list(targets_map)
+        # coverage_context: the module section is the compact coverage page and the
+        # tools are attached; which callable to work on, or whether to read the
+        # module instead, the model decides from the page it is shown.
+        coverage_page = llm_config.coverage_context
+        targets = list(targets_map)
         names = [target_name(gao) for gao in targets]
         # Tool mode keeps the prompt small: the targets section already names the
         # callables, so the module section is only the compact coverage page; the
         # model pulls the rest through the tools.
-        tool_mode = one_callable and llm_config.minimal_context_prompt and context_tools_enabled()
+        tool_mode = coverage_page and llm_config.minimal_context_prompt and context_tools_enabled()
         module_code = seed_coverage_context() if tool_mode else get_module_context(names)
         prompt = LLMOnlyIterationPrompt(
             targets,
@@ -289,7 +282,6 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
             diagnostics={gao: diagnostics[gao] for gao in targets if gao in diagnostics},
             visibility_instructions=get_visibility_instructions(),
             tests_per_query=llm_config.tests_per_query,
-            one_callable=one_callable,
             tool_mode=tool_mode,
         )
         generation = self.model.llm_test_case_handler.generate_chromosomes(

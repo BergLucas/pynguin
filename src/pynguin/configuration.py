@@ -1429,12 +1429,12 @@ class LLMConfiguration:
     coverage_context: bool = False
     """Whether the minimal-context prompt and the follow-up prompts seed the model
     with the current coverage (module totals and the least-covered callables,
-    ``tools.COVERAGE_PAGE`` per page, from the search's latest snapshot) and ask
-    for at most five tests for
-    one targeted callable per response.  Requires ``COVERAGE`` in ``context_tools``:
-    the model reads its callable with ``get_function_coverage``, resolves names with
-    ``find_symbol`` and pages the overview with ``skip``; without the snapshot the
-    prompts simply carry no coverage section."""
+    ``tools.COVERAGE_PAGE`` per page, from the search's latest snapshot), so the
+    model sees where the gaps are and chooses what to test and read next.  Requires
+    ``COVERAGE`` in ``context_tools``: the model reads a callable with
+    ``get_function_coverage``, resolves names with ``find_symbol`` and pages the
+    overview with ``skip``; without the snapshot the prompts simply carry no
+    coverage section."""
 
     max_retries: int = 8
     """The maximum number of retries for LLM requests."""

@@ -22,10 +22,6 @@ if TYPE_CHECKING:
     from pynguin.large_language_model.targets import TargetDiagnosis
     from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
-#: The answer to a one-callable round is a focused suite of a few tests: cap its
-#: generation so a model that ignores the bound pays seconds, not minutes.
-ONE_CALLABLE_MAX_TOKENS = 1200
-
 
 class LLMOnlyIterationPrompt(Prompt):
     """Asks for tests for the uncovered callables, with the feedback of the last rounds.
@@ -50,7 +46,6 @@ class LLMOnlyIterationPrompt(Prompt):
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis] | None = None,
         visibility_instructions: str = "",
         tests_per_query: int = 0,
-        one_callable: bool = False,
         tool_mode: bool = False,
     ):
         """Initializes the prompt.
@@ -70,8 +65,6 @@ class LLMOnlyIterationPrompt(Prompt):
                 module the generated tests may call.
             tests_per_query: How many test functions to ask for; 0 asks for no
                 particular number.
-            one_callable: Whether to ask for tests for a single callable instead of
-                all listed ones (``large_language_model.coverage_context``).
             tool_mode: Whether the query of this prompt runs with the context tools
                 attached, so ``module_code`` is the overview and the model reads
                 bodies through the tools (``minimal_context_prompt`` and
@@ -87,7 +80,6 @@ class LLMOnlyIterationPrompt(Prompt):
         self.coverage_summary = coverage_summary
         self.failures = failures
         self.existing_tests = list(existing_tests)
-        self.one_callable = one_callable
         self.supports_context_tools = tool_mode
         super().__init__()
 
@@ -103,7 +95,6 @@ class LLMOnlyIterationPrompt(Prompt):
             "existing_tests",
             "module_name",
             "module_alias",
-            "one_callable",
             "tool_mode",
         ]
 
@@ -111,10 +102,9 @@ class LLMOnlyIterationPrompt(Prompt):
         """Builds the rendered request.
 
         Returns:
-            The rendered request; with ``one_callable``, its output is capped
-            (``ONE_CALLABLE_MAX_TOKENS``) so the focused suite stays short.
+            The rendered request.
         """
-        request = self.render(
+        return self.render(
             uncovered_targets=self._targets.build_callables_prompt_section(),
             module_code=self.module_code,
             module_path=self.module_path,
@@ -125,11 +115,5 @@ class LLMOnlyIterationPrompt(Prompt):
             existing_tests=self.existing_tests,
             module_name=config.configuration.module_name,
             module_alias=get_module_alias(config.configuration.module_name),
-            one_callable=self.one_callable,
             tool_mode=self.supports_context_tools,
         )
-        if self.one_callable:
-            import dataclasses  # noqa: PLC0415
-
-            return dataclasses.replace(request, max_tokens=ONE_CALLABLE_MAX_TOKENS)
-        return request

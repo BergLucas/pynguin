@@ -7,17 +7,8 @@
 user_message_template: |
   ### Task
   The pytest tests written so far do not cover all of the module under test.
-  {% if one_callable -%}
-  Work on THE callable below (one of the least covered, chosen for this round),
-  and aim at 100% statement and branch coverage OF THAT ONE CALLABLE: read it with
-  `get_function_coverage` and write a focused suite of AT MOST 5 test functions that
-  together hit all its uncovered lines and branch outcomes. Do not read anything
-  else, do not spread over several callables, and do not rewrite tests for what is
-  already covered.
-  {% else -%}
   Write additional tests that exercise the uncovered callables below, covering their
   statements and branches.
-  {% endif -%}
   {% if tests_per_query > 0 -%}
   Write exactly {{ tests_per_query }} test functions.
   {% endif %}
@@ -78,8 +69,8 @@ user_message_template: |
   ```
   {{ module_code }}
   ```
-  Read your callable with `get_function_coverage` (not its source body with
-  `read_module`); `find_symbol` resolves a name to its module and line range.
+  Choose yourself where to spend the tests: a callable of the page, read it with
+  `get_function_coverage`, or the whole module with `read_module`.
   {% else -%}
   - Module source code:
   ```python

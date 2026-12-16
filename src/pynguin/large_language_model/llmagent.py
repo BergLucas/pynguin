@@ -1201,7 +1201,6 @@ class LLMAgent:  # noqa: PLR0904
                 get_context_tool_instructions(),
                 seed_module_context(),
                 visibility_instructions=get_visibility_instructions(),
-                one_callable=llm_config.coverage_context,
             )
         module_code = get_module_context()
 

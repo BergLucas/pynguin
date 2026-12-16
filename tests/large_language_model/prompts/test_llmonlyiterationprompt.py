@@ -51,7 +51,7 @@ def test_prompt_lists_targets_and_coverage():
     assert "### Existing tests" not in text
 
 
-def test_one_callable_prompt_targets_one_callable_and_caps_the_answer():
+def test_tool_mode_prompt_shows_coverage_page_without_capping():
     config.configuration.module_name = "pkg.shapes"
     function = _function()
     prompt = LLMOnlyIterationPrompt(
@@ -59,20 +59,15 @@ def test_one_callable_prompt_targets_one_callable_and_caps_the_answer():
         "# coverage of pkg.shapes: lines 1/2",
         "pkg/shapes.py",
         coverage_summary="After 1 round, 1 tests cover 2 of 5 goals (40%).",
-        one_callable=True,
         tool_mode=True,
     )
     request = prompt.render_request()
     text = request.messages[-1]["content"]
-    assert "100% statement and branch coverage OF THAT ONE CALLABLE" in text
-    assert "AT MOST 5 test functions" in text
-    assert "get_function_coverage" in text
-    # The answer of a one-callable round is short, by request budget too.
-    from pynguin.large_language_model.prompts.llmonlyiterationprompt import (  # noqa: PLC0415
-        ONE_CALLABLE_MAX_TOKENS,
-    )
-
-    assert request.max_tokens == ONE_CALLABLE_MAX_TOKENS
+    # The model chooses what to work on: no single-target order, no answer cap.
+    assert "Choose yourself where to spend the tests" in text
+    assert "ONE CALLABLE" not in text
+    assert "AT MOST" not in text
+    assert request.max_tokens is None
     # The module section is the coverage page, not the fenced source.
     assert "# coverage of pkg.shapes: lines 1/2" in text
     assert "Module source code" not in text

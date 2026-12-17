@@ -289,7 +289,9 @@ def test_session_info_states_start_and_budget(algorithm):
 
 
 def test_search_instructions_only_mention_run_search_when_configured(algorithm):
+    # The tool descriptions live in the schemas; the prose only adds the rule
+    # telling the model when to use run_search, and only when it exists.
     config.configuration.large_language_model.harness_search = None
     assert "run_search" not in algorithm._search_instructions()
     config.configuration.large_language_model.harness_search = config.Algorithm.DYNAMOSA
-    assert "DYNAMOSA" in algorithm._search_instructions()
+    assert "run_search" in algorithm._search_instructions()

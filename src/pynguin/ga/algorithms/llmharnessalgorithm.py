@@ -338,39 +338,31 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         return schemas
 
     def _search_instructions(self) -> str:
-        """Describes the harness tools in prose for the system prompt.
+        """The cross-tool rules for the system prompt.
+
+        The tools and their arguments are described by the schemas sent with every
+        turn; this only adds the discipline the schemas cannot express: submit as
+        you go, check the budget before anything long, use the search at a
+        plateau.
 
         Returns:
             The instructions.
         """
-        llm_config = config.configuration.large_language_model
         lines = [
-            "Harness tools (Pynguin runs them and tells you the result):",
-            "- `submit_tests(code)` runs your pytest suite and reports which tests"
-            " ran, the goals and coverage the whole suite now reaches, and the exact"
-            " error of every test that failed. A failing submission costs you nothing"
-            " but this round: fix it and submit again.",
+            "Harness tools: Pynguin runs them and answers in this conversation (see"
+            " their schemas). Rules that govern them:",
+            "- Submit tests as you go instead of saving them for the end: the"
+            " session ends at a hard deadline and only submitted tests survive."
+            " A failing submission costs nothing but that round.",
+            "- Before writing a big suite or running a search, check `time_left`"
+            " and `generation_speed` and size the work to what is still"
+            " affordable.",
         ]
-        if llm_config.harness_search is not None:
-            names = " or ".join(algorithm.value for algorithm in _HARNESS_SEARCHES)
+        if config.configuration.large_language_model.harness_search is not None:
             lines.append(
-                f"- `run_search(generations?, algorithm?)` evolves your current suite"
-                f" with a genetic search (up to"
-                f" {llm_config.harness_search_generations} generations; algorithm"
-                f" {names}, default {self._default_search().value}) and reports the"
-                " coverage gained. Call it when your own tests stop adding coverage,"
-                " then target what is still uncovered."
+                "- Call `run_search` when your own submissions stop finding new"
+                " coverage, then aim your next tests at what it left uncovered."
             )
-        lines.extend([
-            "- `time_left()` reports the wall-clock seconds left in this session: the"
-            " budget runs out at a fixed deadline and everything you have not"
-            " submitted by then is lost, so check it before anything long.",
-            "- `generation_speed()` reports the output tokens/s this endpoint has"
-            " produced for you so far (~50-100 tokens per test function): use it to"
-            " decide how much more you can still write in the time left.",
-            "- `finish()` ends the session when you are done; every test you"
-            " submitted is part of the final suite regardless.",
-        ])
         return "\n".join(lines)
 
     # ------------------------------------------------------------------

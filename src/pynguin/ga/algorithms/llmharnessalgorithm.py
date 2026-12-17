@@ -57,6 +57,10 @@ _logger = logging.getLogger(__name__)
 # share, so they are not offered.
 _HARNESS_SEARCHES = (config.Algorithm.MOSA, config.Algorithm.DYNAMOSA)
 
+#: Consecutive finish attempts the guard refuses before it accepts the end of the
+#: session: a weak model insists on ending, and refusing again only burns turns.
+_MAX_GUARD_REFUSALS = 2
+
 
 def search_deadline(stopping_conditions: Iterable[StoppingCondition]) -> float | None:
     """The ``time.monotonic`` point the search time budget runs out at.
@@ -169,6 +173,9 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         self._search_kind: config.Algorithm | None = None
         self._submissions = 0
         self._search_calls = 0
+        # How many finish attempts the guard refused since the model last worked;
+        # after _MAX_GUARD_REFUSALS more attempts it accepts the end.
+        self._guard_refusals = 0
         # The time.monotonic point the search budget runs out at (None: no cap).
         self._deadline: float | None = None
 
@@ -396,6 +403,8 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 chromosome.add_coverage_function(coverage_function)
             chromosomes.append(chromosome)
         self._submissions += 1
+        # Back to work: the model may try to end again and get refused again.
+        self._guard_refusals = 0
         # response=None: a failing submission is not repaired in the background, the
         # model sees the failures in this tool result and fixes them itself.
         self._integrate(LLMGeneration(chromosomes=chromosomes))
@@ -520,23 +529,31 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         """
         if not self.resources_left():
             return None
+        if self._guard_refusals >= _MAX_GUARD_REFUSALS:
+            # The model insists on ending: refusing again only burns turns
+            # (measured with a weak model: 14 refusals in a row, then the
+            # search timeout ended the run with the same empty suite anyway).
+            return None
+        self._guard_refusals += 1
         uncovered = len(self._archive.uncovered_goals)
         if uncovered == 0:
             return None
         if not self._submissions and not self._search_calls:
             return (
                 "You have not submitted any test yet, so the suite is empty and"
-                " nothing is covered. Write tests for the uncovered callables you"
-                " already read and call submit_tests with them."
+                " nothing is covered. Start small: write one test for one"
+                " uncovered callable you already read and call submit_tests with"
+                " it, then continue from what it reported. If you cannot write"
+                " any, answer without a tool call once more to end the session."
             )
         return (
             f"Not everything is covered yet: {uncovered} of"
             f" {self._number_of_goals} goals are still uncovered."
             f" {self._coverage_summary()}"
             " Look at what is still uncovered with get_coverage_overview or"
-            " get_function_coverage, write tests for it, and submit them. Answer"
-            " without a tool call again only when you truly cannot improve the"
-            " coverage further."
+            " get_function_coverage, write tests for it, and submit them. If you"
+            " truly cannot improve the coverage further, answer without a tool"
+            " call once more to end the session."
         )
 
     def _tool_budget_left(self, arguments: dict) -> str:

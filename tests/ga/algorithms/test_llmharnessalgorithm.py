@@ -324,6 +324,20 @@ def test_finish_guard_lists_the_uncovered_goals(algorithm):
     assert "get_coverage_overview" in message
 
 
+def test_finish_guard_accepts_after_repeated_refusals(algorithm):
+    # The guard refuses twice, then accepts the model's insistence to end.
+    algorithm.resources_left = lambda: True
+    algorithm._submissions = 1
+    algorithm._coverage_summary = lambda: ""
+    assert algorithm._finish_guard() is not None
+    assert algorithm._finish_guard() is not None
+    assert algorithm._finish_guard() is None
+    # Working again re-opens the refusals.
+    algorithm._submissions += 1
+    algorithm._guard_refusals = 0
+    assert algorithm._finish_guard() is not None
+
+
 def test_search_instructions_only_mention_run_search_when_configured(algorithm):
     # The tool descriptions live in the schemas; the prose only adds the rule
     # telling the model when to use run_search, and only when it exists.

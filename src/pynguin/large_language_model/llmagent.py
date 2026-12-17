@@ -51,7 +51,6 @@ from pynguin.large_language_model.prompts.uncoveredtargetsprompt import (
 )
 from pynguin.large_language_model.tools import (
     COVERAGE_PAGE,
-    FULL_READ_MAX_LINES,
     MAX_LINES,
     ModuleContextTools,
 )
@@ -618,10 +617,6 @@ def get_context_tool_instructions() -> str:
         f"{MAX_LINES} numbered source lines of the module under test; target "
         "the read with the outline's line numbers. Use it for bodies you "
         "cannot infer.",
-        f"- when the outline's header calls the module small (at most "
-        f"{FULL_READ_MAX_LINES} lines), read its whole source in one call with "
-        "`read_module` without start_line or end_line, instead of several "
-        "ranged reads.",
         "- `get_docstrings(symbols=[...])` returns the docstrings of named "
         "symbols; use it to learn intended behaviour and exceptions.",
         "- `get_module_outline(module=...)` outlines ANOTHER already imported "

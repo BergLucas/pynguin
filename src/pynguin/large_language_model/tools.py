@@ -54,13 +54,6 @@ DEFAULT_LINES = 80
 #: roughly 15k characters of context, a comfortable fraction of the 64k-token
 #: context the study's endpoints serve (OLLAMA_CONTEXT_LENGTH).
 MAX_LINES = 400
-#: A module of at most this many lines counts as small: ``read_module`` without a
-#: line range then returns its whole source in one call. 1000 lines is about
-#: 35k characters (~10k tokens) at typical line widths: still half the served
-#: context, and one call replaces the range-by-range reads that used to exhaust
-#: the tool-call budget on modules of 500-1000 lines. A bigger module has to be
-#: read in ranges.
-FULL_READ_MAX_LINES = 1000
 #: Each returned line is truncated to this many characters.
 MAX_LINE_LEN = 400
 #: Maximum number of symbols a single ``get_docstrings`` call resolves.
@@ -202,18 +195,15 @@ _TOOL_SCHEMA_ENTRIES: list[dict | list[dict]] = [
     _tool(
         "read_module",
         "Read numbered lines from the source file of a project module; lines "
-        f"longer than {MAX_LINE_LEN} characters are truncated. Omit start_line and "
-        f"end_line to read the whole module at once (at most "
-        f"{FULL_READ_MAX_LINES} lines, see the outline's header); pass a range to "
-        f"read a part of it, of at most {MAX_LINES} lines. Use the outline's line "
-        "numbers to target the range, or grep.",
+        f"longer than {MAX_LINE_LEN} characters are truncated. With no line "
+        f"bounds you get the first {DEFAULT_LINES} lines; with only start_line, "
+        f"{DEFAULT_LINES} lines from it; a range of at most {MAX_LINES} lines "
+        "otherwise. Use the outline's line numbers to target the range, or grep.",
         {
             "module": _MODULE_ARG,
             "start_line": {
                 "type": "integer",
-                "description": (
-                    "First line to read, 1-based. Omit both line bounds to read the whole module."
-                ),
+                "description": ("First line to read, 1-based; omit it to start at line 1."),
             },
             "end_line": {
                 "type": "integer",
@@ -423,10 +413,11 @@ class ModuleContextTools:
         for node in tree.body:
             self._outline_node(node, out)
         header = f"# outline of {target.__name__} ({len(lines)} lines"
-        if len(lines) <= FULL_READ_MAX_LINES:
-            header += ", a small module: read_module with no line range returns its whole source"
-            if target is self._module:
-                header += " (or a callable's body with get_function_coverage)"
+        if target is self._module:
+            header += (
+                "; a callable's body is shown by get_function_coverage, its source "
+                "is read with read_module"
+            )
         header += ")\n"
         if not out:
             return header + f"# {target.__name__}: no top-level definitions"
@@ -524,10 +515,8 @@ class ModuleContextTools:
         Args:
             module: The module name; None for the module under test.
             start_line: First line to read, 1-based; omit it to start at line 1.
-            end_line: Last line to read; omit it to end at the file's end when
-                ``start_line`` is omitted too (whole file, at most
-                :data:`FULL_READ_MAX_LINES` lines), and at :data:`DEFAULT_LINES`
-                lines after ``start_line`` otherwise.
+            end_line: Last line to read; omit it to end at :data:`DEFAULT_LINES`
+                lines after ``start_line``.
             grep: Only keep lines containing this text (case-insensitive).
 
         Returns:
@@ -541,24 +530,10 @@ class ModuleContextTools:
             return f"read_module: no source file available for {target.__name__}"
         try:
             start = 1 if start_line is None else max(1, int(start_line))
-            if start_line is None and end_line is None:
-                end = len(lines)
-            elif end_line is None:
-                end = start + DEFAULT_LINES - 1
-            else:
-                end = int(end_line)
+            end = start + DEFAULT_LINES - 1 if end_line is None else int(end_line)
         except (TypeError, ValueError):
             return "error: start_line and end_line must be integers"
-        whole_file = start == 1 and end >= len(lines)
-        if whole_file:
-            if len(lines) > FULL_READ_MAX_LINES:
-                return (
-                    f"(the file has {len(lines)} lines: reading it whole needs at "
-                    f"most {FULL_READ_MAX_LINES}; pass a start_line and an end_line)"
-                )
-            end = len(lines)
-        else:
-            end = min(end, start + MAX_LINES - 1, len(lines))
+        end = min(end, start + MAX_LINES - 1, len(lines))
         if start > len(lines):
             return f"(the file has {len(lines)} lines: start_line={start} is out of range)"
         return self._numbered(target, lines, start, end, grep)

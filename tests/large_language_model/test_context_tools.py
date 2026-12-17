@@ -116,28 +116,23 @@ def test_read_module_numbered_range(toolkit):
     assert "class Calc" not in out
 
 
-def test_outline_header_shows_size_and_smallness(toolkit, tmp_path):
+def test_outline_header_shows_size(toolkit, tmp_path):
     out = toolkit.get_module_outline()
     total = len((tmp_path / "fakepkg.py").read_text(encoding="utf-8").splitlines())
     assert f"({total} lines" in out.splitlines()[0]
-    assert "small module" in out
-    assert "read_module with no line range" in out
+    assert "read_module" in out
 
 
-def test_read_module_without_range_reads_whole_small_module(toolkit):
+def test_read_module_without_range_reads_default_window(toolkit, monkeypatch):
+    # No special-casing of small modules: no bounds means the default window
+    # from line 1, whatever the module's size.
+    monkeypatch.setattr("pynguin.large_language_model.tools.DEFAULT_LINES", 8)
     out = toolkit.read_module()
     assert "def add(a, b):" in out
-    assert "class Calc:" in out  # everything, no 150-line window cut
-    assert f"of {len(toolkit._source_lines(toolkit._module))}" in out
-
-
-def test_read_module_whole_refused_for_big_module(toolkit, monkeypatch):
-    monkeypatch.setattr("pynguin.large_language_model.tools.FULL_READ_MAX_LINES", 10)
-    out = toolkit.read_module()
-    assert "pass a start_line and an end_line" in out
-    # Passing a range still works on a big module.
-    ranged = toolkit.read_module(start_line=1, end_line=8)
-    assert "def add(a, b):" in ranged
+    assert "class Calc:" not in out  # cut at the window, not the file's end
+    # A range still reads what it says.
+    ranged = toolkit.read_module(start_line=1, end_line=22)
+    assert "class Calc:" in ranged
 
 
 def test_read_module_start_only_reads_default_window(toolkit):

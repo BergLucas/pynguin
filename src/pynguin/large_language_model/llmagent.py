@@ -149,7 +149,7 @@ class _HarnessToolState:
 
         Returns:
             Whether one of the calls was ``finish``, and the tool-call log for the
-            trace (name, arguments, result size).
+            trace (name, arguments, and the full result with its size).
         """
         max_calls = config.configuration.large_language_model.context_tools_max_calls
         budget = max_calls if max_calls is not None and max_calls > 0 else None
@@ -197,7 +197,12 @@ class _HarnessToolState:
                         ]
                 else:
                     result = f"Unknown tool {name!r}; use one of {sorted(self.handlers)}."
-            log.append({"name": name, "arguments": arguments[:500], "result_chars": len(result)})
+            log.append({
+                "name": name,
+                "arguments": arguments[:500],
+                "result_chars": len(result),
+                "result": result,
+            })
             messages.append(_tool_message(call["id"], result))
         return finished, log
 

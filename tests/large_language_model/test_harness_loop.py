@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import pynguin.configuration as config
+from pynguin.large_language_model import llmagent
 from pynguin.large_language_model.llmagent import LLMAgent
 from pynguin.large_language_model.prompts.harnessprompt import HarnessPrompt
 from pynguin.large_language_model.request import RenderedRequest
@@ -192,6 +193,25 @@ def test_failed_turn_ends_conversation(agent, toolkit, handlers):
     assert not finished
     assert content is None
     handlers["finish"].assert_not_called()
+
+
+def test_tool_call_log_carries_the_result_text(toolkit, handlers):
+    # The trace must show what the tools answered, not only how long it was.
+    state = llmagent._HarnessToolState(
+        schemas=list(toolkit.schemas.return_value),
+        context_names={"read_module"},
+        handlers=handlers,
+        toolkit=toolkit,
+    )
+    messages: list[dict] = []
+    call = {
+        "id": "c1",
+        "function": {"name": "read_module", "arguments": "{}"},
+    }
+    _finished, log = state.serve([call], messages)
+    assert log[0]["name"] == "read_module"
+    assert log[0]["result"] == toolkit.call.return_value
+    assert log[0]["result_chars"] == len(toolkit.call.return_value)
 
 
 def test_repeated_context_call_refused_until_suite_changes(agent, toolkit, handlers):

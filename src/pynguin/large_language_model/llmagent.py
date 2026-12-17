@@ -903,16 +903,26 @@ class LLMAgent:  # noqa: PLR0904
         )
         messages: list[dict[str, Any]] = [dict(message) for message in request.messages]
         content: str | None = None
+        # How many messages were in the conversation when the last turn was sent:
+        # the messages after that (the model's own answer excluded) are the input
+        # the next record shows.
+        sent_at = 0
 
         for _turn in range(max(2, max_turns)):
             turn_request = dataclasses.replace(request, tools=state.schemas or None)
             record = _new_record(turn_request, prompt, purpose=CallPurpose.HARNESS.value)
-            # A persistent conversation would put the whole history in every record:
-            # keep only the opening messages and the newest one.
-            if len(record.prompt) > 3:
-                record.prompt = record.prompt[:2] + record.prompt[-1:]
+            if sent_at:
+                # A persistent conversation would repeat the whole history, and the
+                # opening system/user prompt with it, in every record: a turn after
+                # the first only records what the model received since its previous
+                # answer, i.e. the tool results or the harness's own message (e.g.
+                # the guard refusing an early end because coverage is incomplete).
+                # messages[sent_at] is the previous answer, already the record's
+                # response.
+                record.prompt = [dict(message) for message in messages[sent_at + 1 :]]
             usage = CallUsage()
             started = time.perf_counter()
+            sent_at = len(messages)
             message = self._send_harness_turn(turn_request, messages, usage)
             if message is None:
                 self._finish_harness_turn(record, None, usage, started)

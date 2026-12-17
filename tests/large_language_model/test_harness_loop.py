@@ -219,6 +219,32 @@ def test_failed_turn_ends_conversation(agent, toolkit, handlers):
     handlers["submit_tests"].assert_not_called()
 
 
+def test_turn_records_show_only_the_new_input(agent, toolkit, handlers, monkeypatch):
+    # The opening record carries the prompt; every later record carries only what
+    # the model received since its previous answer (the tool results, or the
+    # guard's coverage complaint) instead of the whole conversation.
+    records = []
+    monkeypatch.setattr(llmagent, "write_record", records.append)
+    verdicts = ["Not everything is covered yet: 1 of 3 goals are uncovered.", None]
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": 1})]),
+        _assistant(content="I am done."),
+        _assistant(content="OK, now I am done."),
+    ]
+    _content, finished = _run(agent, toolkit, handlers, finish_guard=lambda: verdicts.pop(0))
+
+    assert finished
+    assert len(records) == 3
+    # Turn 0: the full opening prompt (system + user).
+    assert [m["role"] for m in records[0].prompt] == ["system", "user"]
+    # Turn 1: only the tool result the model received after its first answer.
+    assert [m["role"] for m in records[1].prompt] == ["tool"]
+    assert "def f(x)" in records[1].prompt[0]["content"]
+    # Turn 2: only the guard's refusal, not the repeated history.
+    assert [m["role"] for m in records[2].prompt] == ["user"]
+    assert "Not everything is covered" in records[2].prompt[0]["content"]
+
+
 def test_tool_call_log_carries_the_result_text(toolkit, handlers):
     # The trace must show what the tools answered, not only how long it was.
     state = llmagent._HarnessToolState(

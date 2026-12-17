@@ -233,6 +233,21 @@ def test_identical_results_end_a_stuck_conversation(agent, toolkit, handlers):
     assert toolkit.call.call_count <= llmagent._MAX_IDENTICAL_RESULTS
 
 
+def test_resent_identical_calls_end_a_stuck_conversation(agent, toolkit, handlers):
+    # A model re-submitting the same code loops even though the answers differ
+    # (the round counter moves): the identical *calls* are what ends it.
+    rounds = iter(range(1, 100))
+    handlers["submit_tests"].side_effect = lambda _args: f"After {next(rounds)} rounds, 3/47."
+    agent.script[:] = [
+        _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})])
+    ] * 10
+    _content, finished = _run(agent, toolkit, handlers, max_turns=10)
+
+    assert not finished
+    assert len(agent.turns) == llmagent._MAX_IDENTICAL_RESULTS
+    assert handlers["submit_tests"].call_count == llmagent._MAX_IDENTICAL_RESULTS
+
+
 def test_varied_results_never_trigger_the_breaker(agent, toolkit, handlers):
     # Distinct calls answer distinctly: a working session is never broken, even
     # with more calls than the breaker's threshold.
@@ -323,7 +338,7 @@ def test_repeated_refusals_withdraw_the_context_tools(agent, toolkit, handlers):
     agent.script[:] = (
         [_assistant(tool_calls=calls)]  # served
         + [_assistant(tool_calls=calls)] * 3  # refusals; the 3rd withdraws
-        + [_assistant(tool_calls=calls)]  # answers with the withdrawal notice
+        + [_assistant(tool_calls=[("read_module", {"offset": 1})])]  # withdrawal notice
         + [_assistant(content="done")]
     )
     _content, finished = _run(agent, toolkit, handlers)

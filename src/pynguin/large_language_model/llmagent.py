@@ -93,9 +93,10 @@ _STATS_LOCK = threading.Lock()
 # identical calls in a row) has nothing more to learn from them.
 _MAX_REPEAT_REFUSALS = 3
 
-# Consecutive tool calls that answered exactly alike after which the conversation
-# is ended: even the withdrawal does not break such a loop (measured: a model
-# that kept calling a withdrawn tool, served the same refusal 52 times).
+# Consecutive tool calls in a row that either answered exactly alike, or were the
+# previous call resent, after which the conversation is ended: even the
+# withdrawals do not break such a loop (measured: a model that called a withdrawn
+# tool 52 times, and one that re-submitted the same code 50 times).
 _MAX_IDENTICAL_RESULTS = 5
 
 
@@ -146,6 +147,14 @@ class _HarnessToolState:
 
     identical_results: int = 0
     """How many calls in a row answered exactly like the one before them."""
+
+    last_call: str | None = None
+    """The previous call's (name, arguments), to spot a model stuck on re-sending
+    the same call (e.g. re-submitting the same code, whose answers differ only in
+    the round counter)."""
+
+    identical_calls: int = 0
+    """How many calls in a row were exactly the previous call resent."""
 
     def serve(self, calls: list[dict], messages: list[dict]) -> list[dict]:
         """Serves one assistant turn's tool calls, appending the results to the messages.
@@ -207,7 +216,7 @@ class _HarnessToolState:
         return log
 
     def _log_call(self, log: list[dict], name: str, arguments: str, result: str) -> None:
-        """Records one served call and tracks the identical-result streak.
+        """Records one served call and tracks the identical-call streaks.
 
         Args:
             log: The trace log to append to.
@@ -220,6 +229,12 @@ class _HarnessToolState:
         else:
             self.last_result = result
             self.identical_results = 1
+        key = f"{name}|{arguments or ''}"
+        if key == self.last_call:
+            self.identical_calls += 1
+        else:
+            self.last_call = key
+            self.identical_calls = 1
         log.append({
             "name": name,
             "arguments": arguments[:500],
@@ -230,13 +245,16 @@ class _HarnessToolState:
 
     @property
     def stuck(self) -> bool:
-        """Whether the model loops on calls that all answer exactly alike.
+        """Whether the model loops on the same tool calls.
 
         Returns:
             True once ``_MAX_IDENTICAL_RESULTS`` calls in a row got the very
-            same result; further calls can only repeat it.
+            same result, or ``_MAX_IDENTICAL_RESULTS`` calls in a row were the
+            previous call resent (e.g. the same code to ``submit_tests``, whose
+            answers differ only in the round counter). Such loops repeat
+            forever; only an external stop breaks them.
         """
-        return self.identical_results >= _MAX_IDENTICAL_RESULTS
+        return max(self.identical_results, self.identical_calls) >= _MAX_IDENTICAL_RESULTS
 
     def _refuse_repeat(self, name: str) -> str:
         """Answers a context call that repeats an already-served one.

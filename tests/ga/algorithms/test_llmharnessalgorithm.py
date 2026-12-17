@@ -103,13 +103,13 @@ def test_search_tool_offered_only_with_config(algorithm):
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" not in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "time_left", "finish"]
+    assert names == ["submit_tests", "budget_left", "finish"]
 
     config.configuration.large_language_model.harness_search = config.Algorithm.MOSA
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "run_search", "time_left", "finish"]
+    assert names == ["submit_tests", "run_search", "budget_left", "finish"]
 
 
 def _run_conversation_probe(algorithm) -> dict:
@@ -261,16 +261,16 @@ def test_run_search_clamps_generations(algorithm):
     assert strategy.evolve.call_count == 5
 
 
-def test_time_left_reports_the_budget(algorithm):
-    assert "no wall-clock limit" in algorithm._tool_time_left({})
+def test_budget_left_reports_the_budget(algorithm):
+    assert "no wall-clock limit" in algorithm._tool_budget_left({})
     algorithm._deadline = time.monotonic() + 120
-    out = algorithm._tool_time_left({})
+    out = algorithm._tool_budget_left({})
     assert "119" in out or "120" in out
     # The pace answer the model gets must carry the speed too: weak models
     # never ask for the rate on their own.
     assert "speed" in out
     algorithm._deadline = time.monotonic() - 1
-    assert "used up" in algorithm._tool_time_left({})
+    assert "used up" in algorithm._tool_budget_left({})
 
 
 def test_the_speed_text_carries_the_rate(algorithm):
@@ -287,7 +287,7 @@ def test_session_info_states_start_and_budget(algorithm):
     algorithm._deadline = time.monotonic() + 600
     info = algorithm._session_info()
     assert "budget of 600 seconds" in info
-    assert "time_left()" in info
+    assert "budget_left()" in info
     today = datetime.datetime.now(datetime.timezone.utc).date()
     assert today.strftime("%Y-%m-%d") in info
 

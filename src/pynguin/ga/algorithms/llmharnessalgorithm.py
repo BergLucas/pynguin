@@ -206,7 +206,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         toolkit: ModuleContextTools | None = candidate if candidate.available else None
         handlers: dict[str, Any] = {
             "submit_tests": self._tool_submit_tests,
-            "time_left": self._tool_time_left,
+            "budget_left": self._tool_budget_left,
             "finish": self._tool_finish,
         }
         schemas = self._harness_tool_schemas()
@@ -274,12 +274,12 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 ["code"],
             ),
             _harness_tool(
-                "time_left",
-                "Report the wall-clock time left in this session and your"
-                " generation speed (output tokens/s): how much you have left"
-                " before the search budget runs out and your unsubmitted work is"
-                " lost. Call it before starting anything long (a big suite, a"
-                " search) to decide how much you can still afford.",
+                "budget_left",
+                "Report what is left of this session's wall-clock budget and your"
+                " generation speed (output tokens/s): how long you have before"
+                " the budget runs out and your unsubmitted work is lost. Call it"
+                " before starting anything long (a big suite, a search) to decide"
+                " how much you can still afford.",
                 {},
                 [],
             ),
@@ -346,9 +346,9 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             "- Submit tests as you go instead of saving them for the end: the"
             " session ends at a hard deadline and only submitted tests survive."
             " A failing submission costs nothing but that round.",
-            "- Before writing a big suite or running a search, check `time_left`"
-            " (it also reports your generation speed) and size the work to what"
-            " is still affordable.",
+            "- Before writing a big suite or running a search, check"
+            " `budget_left` (it also reports your generation speed) and size the"
+            " work to what is still affordable.",
         ]
         if config.configuration.large_language_model.harness_search is not None:
             lines.append(
@@ -526,8 +526,8 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             f" {len(self._archive.solutions)} tests in the suite."
         )
 
-    def _tool_time_left(self, arguments: dict) -> str:
-        """Runs the ``time_left`` tool.
+    def _tool_budget_left(self, arguments: dict) -> str:
+        """Runs the ``budget_left`` tool.
 
         The answer carries the generation speed too: a model that checks its
         budget to pace itself needs the rate to turn seconds into work, and it
@@ -540,11 +540,11 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             The seconds left and the speed, or that no time limit is configured.
         """
         if self._deadline is None:
-            return f"time_left: this session has no wall-clock limit; {self._speed_text()}."
+            return f"budget_left: this session has no wall-clock limit; {self._speed_text()}."
         left = self._deadline - time.monotonic()
         if left <= 0:
-            return "time_left: the budget is used up; submit anything left and finish."
-        return f"time_left: {left:.0f} of the budget's seconds are left; {self._speed_text()}."
+            return "budget_left: the budget is used up; submit anything left and finish."
+        return f"budget_left: {left:.0f} of the budget's seconds are left; {self._speed_text()}."
 
     def _speed_text(self) -> str:
         """The session's output-token rate as prose, for the pace tools.
@@ -578,7 +578,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             f"This session started at {started} with a wall-clock budget of"
             f" {budget:.0f} seconds: the search ends at the deadline whether or not"
             " you are done, and everything you have not submitted by then is lost."
-            " Call `time_left()` to see the seconds remaining, and submit your"
+            " Call `budget_left()` to see the seconds remaining, and submit your"
             " tests as you go instead of saving them for the end."
         )
 

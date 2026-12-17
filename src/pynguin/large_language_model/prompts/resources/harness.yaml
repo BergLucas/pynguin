@@ -64,7 +64,10 @@ user_message_template: |
   Write a pytest test suite for the Python module `{{ module_name }}` with the tools
   of this session, aiming for 100% statement and branch coverage. Start by picking
   uncovered callables from the coverage overview, or write tests directly if you
-  already know what to call.
+  already know what to call.{% if session_info %}
+
+  ### Session
+  {{ session_info }}{% endif %}
 
   ### Module under test
   - Module path: `{{ module_path }}`

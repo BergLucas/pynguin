@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import collections
+import datetime
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -98,13 +100,13 @@ def test_search_tool_offered_only_with_config(algorithm):
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" not in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "finish"]
+    assert names == ["submit_tests", "time_left", "finish"]
 
     config.configuration.large_language_model.harness_search = config.Algorithm.MOSA
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "run_search", "finish"]
+    assert names == ["submit_tests", "run_search", "time_left", "finish"]
 
 
 def _run_conversation_probe(algorithm) -> dict:
@@ -256,6 +258,24 @@ def test_run_search_clamps_generations(algorithm):
         algorithm._tool_run_search({"generations": 500})
 
     assert strategy.evolve.call_count == 5
+
+
+def test_time_left_reports_the_budget(algorithm):
+    assert "no wall-clock limit" in algorithm._tool_time_left({})
+    algorithm._deadline = time.monotonic() + 120
+    assert "119" in algorithm._tool_time_left({}) or "120" in algorithm._tool_time_left({})
+    algorithm._deadline = time.monotonic() - 1
+    assert "used up" in algorithm._tool_time_left({})
+
+
+def test_session_info_states_start_and_budget(algorithm):
+    assert not algorithm._session_info()
+    algorithm._deadline = time.monotonic() + 600
+    info = algorithm._session_info()
+    assert "budget of 600 seconds" in info
+    assert "time_left()" in info
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    assert today.strftime("%Y-%m-%d") in info
 
 
 def test_search_instructions_only_mention_run_search_when_configured(algorithm):

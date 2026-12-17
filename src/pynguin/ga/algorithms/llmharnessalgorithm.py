@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -168,6 +169,8 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         self._search_kind: config.Algorithm | None = None
         self._submissions = 0
         self._search_calls = 0
+        # The time.monotonic point the search budget runs out at (None: no cap).
+        self._deadline: float | None = None
 
     # ------------------------------------------------------------------
     # The search main loop
@@ -175,7 +178,8 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
 
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self.before_search_start()
-        self.model.set_search_deadline(search_deadline(getattr(self, "_stopping_conditions", ())))
+        self._deadline = search_deadline(getattr(self, "_stopping_conditions", ()))
+        self.model.set_search_deadline(self._deadline)
         self._number_of_goals = len(self._test_case_fitness_functions)
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
         self._reset_llm_statistics()
@@ -197,12 +201,14 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             tool_instructions=get_context_tool_instructions(),
             search_instructions=self._search_instructions(),
             module_context=seed_module_context(),
+            session_info=self._session_info(),
             visibility_instructions=get_visibility_instructions(),
         )
         candidate = ModuleContextTools.for_module_under_test()
         toolkit: ModuleContextTools | None = candidate if candidate.available else None
         handlers: dict[str, Any] = {
             "submit_tests": self._tool_submit_tests,
+            "time_left": self._tool_time_left,
             "finish": self._tool_finish,
         }
         schemas = self._harness_tool_schemas()
@@ -268,6 +274,15 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                     }
                 },
                 ["code"],
+            ),
+            _harness_tool(
+                "time_left",
+                "Report the wall-clock time left in this session: how long you have"
+                " left before the search budget runs out and your unsubmitted work"
+                " is lost. Call it before starting anything long (a big suite, a"
+                " search) to decide how much you can still afford.",
+                {},
+                [],
             ),
             _harness_tool(
                 "finish",
@@ -336,10 +351,13 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 " coverage gained. Call it when your own tests stop adding coverage,"
                 " then target what is still uncovered."
             )
-        lines.append(
+        lines.extend([
+            "- `time_left()` reports the wall-clock seconds left in this session: the"
+            " budget runs out at a fixed deadline and everything you have not"
+            " submitted by then is lost, so check it before anything long.",
             "- `finish()` ends the session when you are done; every test you"
-            " submitted is part of the final suite regardless."
-        )
+            " submitted is part of the final suite regardless.",
+        ])
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
@@ -509,6 +527,41 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         return (
             f"Session finished after {self._submissions} submissions with"
             f" {len(self._archive.solutions)} tests in the suite."
+        )
+
+    def _tool_time_left(self, arguments: dict) -> str:
+        """Runs the ``time_left`` tool.
+
+        Args:
+            arguments: The JSON-decoded tool arguments (unused).
+
+        Returns:
+            The seconds left, or that no time limit is configured.
+        """
+        if self._deadline is None:
+            return "time_left: this session has no wall-clock limit."
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            return "time_left: the budget is used up; submit anything left and finish."
+        return f"time_left: {left:.0f} of the budget's seconds are left."
+
+    def _session_info(self) -> str:
+        """The wall-clock situation the model starts from, for the first prompt.
+
+        Returns:
+            The start time and budget prose, or an empty string when no search
+            time budget is configured.
+        """
+        if self._deadline is None:
+            return ""
+        budget = self._deadline - time.monotonic()
+        started = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        return (
+            f"This session started at {started} with a wall-clock budget of"
+            f" {budget:.0f} seconds: the search ends at the deadline whether or not"
+            " you are done, and everything you have not submitted by then is lost."
+            " Call `time_left()` to see the seconds remaining, and submit your"
+            " tests as you go instead of saving them for the end."
         )
 
     # ------------------------------------------------------------------

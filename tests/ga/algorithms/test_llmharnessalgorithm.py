@@ -264,7 +264,11 @@ def test_run_search_clamps_generations(algorithm):
 def test_time_left_reports_the_budget(algorithm):
     assert "no wall-clock limit" in algorithm._tool_time_left({})
     algorithm._deadline = time.monotonic() + 120
-    assert "119" in algorithm._tool_time_left({}) or "120" in algorithm._tool_time_left({})
+    out = algorithm._tool_time_left({})
+    assert "119" in out or "120" in out
+    # The pace answer the model gets must carry the speed too: weak models
+    # measure their budget but never call generation_speed on their own.
+    assert "speed" in out
     algorithm._deadline = time.monotonic() - 1
     assert "used up" in algorithm._tool_time_left({})
 

@@ -276,9 +276,10 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             ),
             _harness_tool(
                 "time_left",
-                "Report the wall-clock time left in this session: how long you have"
-                " left before the search budget runs out and your unsubmitted work"
-                " is lost. Call it before starting anything long (a big suite, a"
+                "Report the wall-clock time left in this session and your"
+                " generation speed (output tokens/s): how much you have left"
+                " before the search budget runs out and your unsubmitted work is"
+                " lost. Call it before starting anything long (a big suite, a"
                 " search) to decide how much you can still afford.",
                 {},
                 [],
@@ -538,24 +539,25 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
     def _tool_time_left(self, arguments: dict) -> str:
         """Runs the ``time_left`` tool.
 
+        The answer carries the generation speed too: a model that checks its
+        budget to pace itself needs the rate to turn seconds into work, and it
+        measurably does not call ``generation_speed`` on its own.
+
         Args:
             arguments: The JSON-decoded tool arguments (unused).
 
         Returns:
-            The seconds left, or that no time limit is configured.
+            The seconds left and the speed, or that no time limit is configured.
         """
         if self._deadline is None:
-            return "time_left: this session has no wall-clock limit."
+            return f"time_left: this session has no wall-clock limit; {self._speed_text()}."
         left = self._deadline - time.monotonic()
         if left <= 0:
             return "time_left: the budget is used up; submit anything left and finish."
-        return f"time_left: {left:.0f} of the budget's seconds are left."
+        return f"time_left: {left:.0f} of the budget's seconds are left; {self._speed_text()}."
 
     def _tool_generation_speed(self, arguments: dict) -> str:
         """Runs the ``generation_speed`` tool.
-
-        The rate is the session average: output tokens over LLM call time so far,
-        which is what the model should size its remaining work by.
 
         Args:
             arguments: The JSON-decoded tool arguments (unused).
@@ -563,11 +565,24 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         Returns:
             The average output-token rate, or that no call completed yet.
         """
+        return f"generation_speed: {self._speed_text()}."
+
+    def _speed_text(self) -> str:
+        """The session's output-token rate as prose, for the pace tools.
+
+        Returns:
+            The rate with the test-writing hint, or that nothing is measurable
+            yet.
+        """
         tokens = self.model.llm_output_tokens
         seconds = self.model.llm_calls_timer / 1e9
         if tokens <= 0 or seconds <= 0:
-            return "generation_speed: no completed LLM call to measure yet."
-        return f"generation_speed: {tokens / seconds:.0f} output tokens/s on average so far."
+            return "speed unknown (no completed LLM call yet)"
+        rate = tokens / seconds
+        return (
+            f"speed {rate:.0f} output tokens/s so far (~50-100 tokens per test"
+            f" function, so about {rate / 75:.0f} test functions/s)"
+        )
 
     def _session_info(self) -> str:
         """The wall-clock situation the model starts from, for the first prompt.

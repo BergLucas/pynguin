@@ -114,8 +114,8 @@ _MODULE_ARG = {
 }
 
 
-TOOL_SCHEMAS: dict[config.ContextTool, dict | list[dict]] = {
-    config.ContextTool.OUTLINE: _tool(
+_TOOL_SCHEMA_ENTRIES: list[dict | list[dict]] = [
+    _tool(
         "get_module_outline",
         "List the classes, functions and methods of a project module with their "
         "signature and line number, without their bodies. Use it to find out what a "
@@ -123,7 +123,7 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict | list[dict]] = {
         {"module": _MODULE_ARG},
         [],
     ),
-    config.ContextTool.API: _tool(
+    _tool(
         "get_api_signatures",
         "Show how to call the public classes and functions of a project module: "
         "constructor and function signatures with their annotations. Use it before "
@@ -131,7 +131,7 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict | list[dict]] = {
         {"module": _MODULE_ARG},
         [],
     ),
-    config.ContextTool.DOCSTRING: _tool(
+    _tool(
         "get_docstrings",
         "Return the docstrings of symbols of a project module (the module itself, a "
         "function name, or 'Class.method'). Use it to learn intended behaviour, "
@@ -149,7 +149,7 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict | list[dict]] = {
         },
         ["symbols"],
     ),
-    config.ContextTool.COVERAGE: [
+    [
         _tool(
             "get_coverage_overview",
             "Show the coverage the current test suite reached: the module totals and "
@@ -199,7 +199,7 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict | list[dict]] = {
             ["name"],
         ),
     ],
-    config.ContextTool.SOURCE: _tool(
+    _tool(
         "read_module",
         "Read numbered lines from the source file of a project module; lines "
         f"longer than {MAX_LINE_LEN} characters are truncated. Omit start_line and "
@@ -230,32 +230,13 @@ TOOL_SCHEMAS: dict[config.ContextTool, dict | list[dict]] = {
         },
         [],
     ),
-}
+]
 
-
-def schemas_for(tool: config.ContextTool) -> list[dict]:
-    """The OpenAI tool schema(s) a context tool contributes to a request.
-
-    Args:
-        tool: The configured context tool.
-
-    Returns:
-        Its schema(s) as a list (most tools are one schema; COVERAGE is two).
-    """
-    schema = TOOL_SCHEMAS[tool]
-    return list(schema) if isinstance(schema, list) else [schema]
-
-
-def names_for(tool: config.ContextTool) -> set[str]:
-    """The tool names a context tool exposes to the model.
-
-    Args:
-        tool: The configured context tool.
-
-    Returns:
-        The names of its schemas' functions.
-    """
-    return {schema["function"]["name"] for schema in schemas_for(tool)}
+TOOL_SCHEMAS: list[dict] = [
+    schema
+    for entry in _TOOL_SCHEMA_ENTRIES
+    for schema in ([entry] if isinstance(entry, dict) else entry)
+]
 
 
 def _signature_of(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
@@ -443,14 +424,9 @@ class ModuleContextTools:
             self._outline_node(node, out)
         header = f"# outline of {target.__name__} ({len(lines)} lines"
         if len(lines) <= FULL_READ_MAX_LINES:
-            enabled = config.configuration.large_language_model.context_tools
-            if target is self._module and config.ContextTool.COVERAGE in enabled:
-                # The small-context workflow: bodies come from the coverage tool.
-                header += ", read a callable's body with get_function_coverage"
-            else:
-                header += (
-                    ", a small module: read_module with no line range returns its whole source"
-                )
+            header += ", a small module: read_module with no line range returns its whole source"
+            if target is self._module:
+                header += " (or a callable's body with get_function_coverage)"
         header += ")\n"
         if not out:
             return header + f"# {target.__name__}: no top-level definitions"
@@ -833,13 +809,12 @@ class ModuleContextTools:
     # ------------------------------------------------------------------
 
     def schemas(self) -> list[dict]:
-        """Returns the OpenAI tool schemas of the configured context tools.
+        """Returns the OpenAI tool schemas of the context tools.
 
         Returns:
-            The list of schemas, empty when no context tool is configured.
+            The schemas of all of them; the harness always offers the full set.
         """
-        llm_config = config.configuration.large_language_model
-        return [schema for tool in llm_config.context_tools for schema in schemas_for(tool)]
+        return list(TOOL_SCHEMAS)
 
     def call(self, name: str, arguments: dict) -> str:
         """Executes one tool call and returns its result for the model.
@@ -861,13 +836,8 @@ class ModuleContextTools:
             "get_function_coverage": self.get_function_coverage,
             "find_symbol": self.find_symbol,
         }
-        enabled = {
-            name
-            for tool in config.configuration.large_language_model.context_tools
-            for name in names_for(tool)
-        }
         handler = handlers.get(name)
-        if handler is None or name not in enabled:
+        if handler is None:
             return f"error: unknown tool {name!r}"
         if not isinstance(arguments, dict):
             return "error: tool arguments must be a JSON object"

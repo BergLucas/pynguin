@@ -209,39 +209,32 @@ def test_source_file_read_once_and_cached(toolkit, monkeypatch):
     assert "|" in out
 
 
-def test_dispatch_only_reaches_enabled_tools(toolkit, monkeypatch):
-    monkeypatch.setattr(
-        config.configuration.large_language_model,
-        "context_tools",
-        [config.ContextTool.OUTLINE],
-    )
+def test_dispatch_only_reaches_known_tools(toolkit):
     out = toolkit.call("get_module_outline", {})
     assert "def add" in out
-    assert "unknown tool" in toolkit.call("read_module", {})
+    assert "unknown tool" in toolkit.call("read_something", {})
     assert "unknown tool" in toolkit.call("nope", {})
     assert "error" in toolkit.call("get_module_outline", "not-a-dict")
     assert toolkit.calls == 4
 
 
-def test_dispatch_reports_errors_to_model(toolkit, monkeypatch):
-    monkeypatch.setattr(
-        config.configuration.large_language_model,
-        "context_tools",
-        list(config.ContextTool),
-    )
+def test_dispatch_reports_errors_to_model(toolkit):
     out = toolkit.call("read_module", {"start_line": "abc"})
     assert "must be integers" in out
 
 
-def test_schemas_follow_configuration(monkeypatch):
-    monkeypatch.setattr(
-        config.configuration.large_language_model,
-        "context_tools",
-        [config.ContextTool.OUTLINE, config.ContextTool.SOURCE],
-    )
+def test_schemas_offer_all_tools():
     toolkit = ModuleContextTools(MagicMock())
     names = {schema["function"]["name"] for schema in toolkit.schemas()}
-    assert names == {"get_module_outline", "read_module"}
+    assert names == {
+        "get_module_outline",
+        "get_api_signatures",
+        "get_docstrings",
+        "read_module",
+        "get_coverage_overview",
+        "get_function_coverage",
+        "find_symbol",
+    }
 
 
 def test_for_module_under_test_uses_sys_modules(fake_module, monkeypatch):
@@ -346,17 +339,8 @@ def test_find_symbol_locates_callable(toolkit, coverage_snapshot):  # noqa: ARG0
     assert toolkit.find_symbol("bad name").startswith("find_symbol: invalid")
 
 
-def test_coverage_overview_lists_only_the_module_under_test(
-    toolkit,
-    coverage_snapshot,
-    monkeypatch,
-):
+def test_coverage_overview_lists_only_the_module_under_test(toolkit, coverage_snapshot):
     _ = coverage_snapshot  # the snapshot only: the tool answers from it
-    monkeypatch.setattr(
-        config.configuration.large_language_model,
-        "context_tools",
-        [config.ContextTool.COVERAGE],
-    )
     out = toolkit.get_coverage_overview()
     assert "fakepkg" in out
     # The tool takes no module argument: coverage exists for the SUT only.
@@ -374,16 +358,9 @@ def test_function_coverage_unknown_symbol(toolkit, coverage_snapshot):  # noqa: 
     assert "not found" in toolkit.get_function_coverage("nope")
 
 
-def test_coverage_tools_dispatch(toolkit, coverage_snapshot, monkeypatch):
+def test_coverage_tools_dispatch(toolkit, coverage_snapshot):
     _ = coverage_snapshot  # the snapshot only: the tools answer from it
-    monkeypatch.setattr(
-        config.configuration.large_language_model,
-        "context_tools",
-        [config.ContextTool.COVERAGE],
-    )
     assert "coverage" in toolkit.call("get_coverage_overview", {}).lower()
     assert "NOT " in toolkit.call("get_function_coverage", {"symbol": "Calc.mul"})
-    # Enabled list governs: the source tool is off here.
-    assert toolkit.call("read_module", {}).startswith("error:")
-    schemas = {schema["function"]["name"] for schema in toolkit.schemas()}
-    assert schemas == {"get_coverage_overview", "get_function_coverage", "find_symbol"}
+    # All tools are served, no configuration gates them.
+    assert "|" in toolkit.call("read_module", {})

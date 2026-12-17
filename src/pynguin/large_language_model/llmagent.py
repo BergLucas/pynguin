@@ -54,7 +54,6 @@ from pynguin.large_language_model.tools import (
     FULL_READ_MAX_LINES,
     MAX_LINES,
     ModuleContextTools,
-    names_for,
 )
 from pynguin.large_language_model.tracing import (
     CallOutcome,
@@ -99,10 +98,11 @@ _MAX_EMPTY_ANSWER_NUDGES = 2
 class _HarnessToolState:
     """The tool side of the harness conversation: the offered schemas and their budgets.
 
-    The context tools share one call budget (``context_tools_max_calls``): once it
-    is spent they are withdrawn from the conversation and further calls are refused
-    with a notice, while the harness tools stay available so the model can still
-    work with what it has.
+    The harness always offers all context tools. They share one call budget
+    (``context_tools_max_calls``, unlimited by default): once a set budget is spent
+    they are withdrawn from the conversation and further calls are refused with a
+    notice, while the harness tools stay available so the model can still work
+    with what it has.
     """
 
     schemas: list[dict]
@@ -135,6 +135,7 @@ class _HarnessToolState:
             trace (name, arguments, result size).
         """
         max_calls = config.configuration.large_language_model.context_tools_max_calls
+        budget = max_calls if max_calls is not None and max_calls > 0 else None
         log: list[dict] = []
         finished = False
         for call in calls:
@@ -162,7 +163,7 @@ class _HarnessToolState:
                 elif name in self.context_names and self.toolkit is not None:
                     self.context_calls += 1
                     result = self.toolkit.call(name, parsed)
-                    if max_calls > 0 and self.context_calls >= max_calls:
+                    if budget is not None and self.context_calls >= budget:
                         self.context_withdrawn = True
                         self.schemas = [
                             schema
@@ -561,81 +562,61 @@ def _finish_record(
 
 
 def context_tools_enabled() -> bool:
-    """Whether context tools are configured and the module under test is in memory.
+    """Whether the context tools can serve the module under test.
 
     Returns:
-        True if the tools can serve context, i.e. ``context_tools`` is non-empty and
-        Pynguin imported the module under test (the tools never import anything).
+        True if Pynguin imported the module under test (the tools never import
+        anything); the harness always offers all of them.
     """
-    if not config.configuration.large_language_model.context_tools:
-        return False
     return ModuleContextTools.for_module_under_test().available
 
 
 def get_context_tool_instructions() -> str:
-    """Describes the enabled context tools in prose for the minimal-context prompt.
+    """Describes the context tools in prose for the harness prompt.
 
     The prompt already carries the module's outline and API, so the instructions
     present the tools as the way to go deeper (bodies, docstrings) or wider (other
     project modules).
 
     Returns:
-        The instructions, or an empty string when no context tools are enabled.
+        The instructions, or an empty string when the tools cannot serve the
+        module under test.
     """
     if not context_tools_enabled():
         return ""
-    names = {
-        name
-        for tool in config.configuration.large_language_model.context_tools
-        for name in names_for(tool)
-    }
-    lines = []
-    if "get_coverage_overview" in names:
-        lines.extend([
-            "- `get_coverage_overview()` shows what the tests so far cover: the "
-            f"module totals and the {COVERAGE_PAGE} LEAST covered callables with "
-            f"their line ranges; pass `skip={COVERAGE_PAGE}` for the next page. "
-            "The first page is already in this conversation -- page on only if "
-            "you run out of work.",
-            "- `get_function_coverage(symbol='name')` shows that callable's lines "
-            "marked NOT covered, with branch outcomes; read nothing else of it "
-            "and write for exactly those lines.",
-            "- `find_symbol(name='name')` resolves a (short) callable name to its "
-            "full dotted name, module and line range, across the project "
-            "modules; use it when a name is ambiguous, then pass the answer's "
-            "module to the other tools.",
-        ])
-    if "read_module" in names:
-        lines.extend([
-            "- `read_module(start_line=N, end_line=M)` reads at most "
-            f"{MAX_LINES} numbered source lines of the module under test; target "
-            "the read with the outline's line numbers. Use it for bodies you "
-            "cannot infer.",
-            f"- when the outline's header calls the module small (at most "
-            f"{FULL_READ_MAX_LINES} lines), read its whole source in one call with "
-            "`read_module` without start_line or end_line, instead of several "
-            "ranged reads.",
-        ])
-    if "get_docstrings" in names:
-        lines.append(
-            "- `get_docstrings(symbols=[...])` returns the docstrings of named "
-            "symbols; use it to learn intended behaviour and exceptions."
-        )
-    if "get_module_outline" in names:
-        lines.append(
-            "- `get_module_outline(module=...)` outlines ANOTHER already imported "
-            "project module, e.g. a dependency of the module under test; pass its "
-            "dotted name (the overview of the module under test is already in this "
-            "conversation, do not fetch it again)."
-        )
-    if "get_api_signatures" in names:
-        lines.append(
-            "- `get_api_signatures(module=...)` shows how to call another project "
-            "module's public classes and functions."
-        )
+    lines = [
+        "- `get_coverage_overview()` shows what the tests so far cover: the "
+        f"module totals and the {COVERAGE_PAGE} LEAST covered callables with "
+        f"their line ranges; pass `skip={COVERAGE_PAGE}` for the next page. "
+        "The first page is already in this conversation -- page on only if "
+        "you run out of work.",
+        "- `get_function_coverage(symbol='name')` shows that callable's lines "
+        "marked NOT covered, with branch outcomes; read nothing else of it "
+        "and write for exactly those lines.",
+        "- `find_symbol(name='name')` resolves a (short) callable name to its "
+        "full dotted name, module and line range, across the project "
+        "modules; use it when a name is ambiguous, then pass the answer's "
+        "module to the other tools.",
+        "- `read_module(start_line=N, end_line=M)` reads at most "
+        f"{MAX_LINES} numbered source lines of the module under test; target "
+        "the read with the outline's line numbers. Use it for bodies you "
+        "cannot infer.",
+        f"- when the outline's header calls the module small (at most "
+        f"{FULL_READ_MAX_LINES} lines), read its whole source in one call with "
+        "`read_module` without start_line or end_line, instead of several "
+        "ranged reads.",
+        "- `get_docstrings(symbols=[...])` returns the docstrings of named "
+        "symbols; use it to learn intended behaviour and exceptions.",
+        "- `get_module_outline(module=...)` outlines ANOTHER already imported "
+        "project module, e.g. a dependency of the module under test; pass its "
+        "dotted name (the overview of the module under test is already in this "
+        "conversation, do not fetch it again).",
+        "- `get_api_signatures(module=...)` shows how to call another project "
+        "module's public classes and functions.",
+    ]
     return (
-        "Context tools (the first two query the module under test when `module` is "
-        "omitted; the last two take the dotted name of a project dependency):\n" + "\n".join(lines)
+        "Context tools (they read the module under test; those noted also take "
+        "the dotted name of another already imported project module):\n" + "\n".join(lines)
     )
 
 
@@ -644,19 +625,18 @@ def seed_module_context() -> str:
 
     It reuses the context tools on the module under test: the outline (every
     definition with signature and line number) and the public API, both served
-    from memory.  With the ``COVERAGE`` context tool it also carries the current
-    coverage per callable (least covered first), so the model starts on the
-    biggest gap instead of spending tool calls to find it.
+    from memory.  It also carries the current coverage per callable (least
+    covered first), so the model starts on the biggest gap instead of spending
+    tool calls to find it.
 
     Returns:
         The overview.
     """
     toolkit = ModuleContextTools.for_module_under_test()
     parts = [part for part in (toolkit.get_module_outline(), toolkit.get_api_signatures()) if part]
-    if config.ContextTool.COVERAGE in config.configuration.large_language_model.context_tools:
-        coverage = toolkit.get_coverage_overview()
-        if not coverage.startswith(("No test", "get_coverage_overview:")):
-            parts.append(coverage)
+    coverage = toolkit.get_coverage_overview()
+    if not coverage.startswith(("No test", "get_coverage_overview:")):
+        parts.append(coverage)
     return "\n\n".join(parts)
 
 

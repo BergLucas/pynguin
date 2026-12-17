@@ -308,37 +308,6 @@ class ContextRepresentation(str, enum.Enum):
     available, otherwise one generated from the module's source."""
 
 
-class ContextTool(str, enum.Enum):
-    """The context-retrieval tools an LLM may call during test generation.
-
-    The tools read what Pynguin already has in memory (the imported module under
-    test); source files are only read from disk when a tool needs source lines and
-    are cached after the first read.  They are unavailable when the module under
-    test could not be imported.
-    """
-
-    OUTLINE = "OUTLINE"
-    """``get_module_outline``: one line per module-level and class-level definition,
-    with its signature and line number, without bodies."""
-
-    API = "API"
-    """``get_api_signatures``: the call signatures of the module's public API, taken
-    from the imported module's objects."""
-
-    DOCSTRING = "DOCSTRING"
-    """``get_docstrings``: the docstrings of named symbols, taken from the imported
-    module's objects."""
-
-    SOURCE = "SOURCE"
-    """``read_module``: a filtered, numbered range of the module's source lines."""
-
-    COVERAGE = "COVERAGE"
-    """``get_coverage_overview`` / ``get_function_coverage``: the coverage the current
-    test suite reached, module-wide (the least-covered callables first) and per line
-    inside one callable.  From the search's latest coverage snapshot; answers that no
-    test ran yet before the first iteration."""
-
-
 class StatisticsBackend(str, enum.Enum):
     """The different available statistics backends to write statistics."""
 
@@ -1413,23 +1382,16 @@ class LLMConfiguration:
     ``STUB`` a ``.pyi``-style stub.  If the source cannot be read, signatures taken
     from the imported module are sent instead."""
 
-    context_tools: list[ContextTool] = dataclasses.field(default_factory=list)
-    """The context-retrieval tools the LLM may call in the ``LLM_HARNESS`` conversation
-    (empty disables them).  Instead of putting the whole module into the prompt, the
-    model can pull what it needs: ``OUTLINE`` (symbol summary with line numbers),
-    ``API`` (public call signatures), ``DOCSTRING`` (docstrings of symbols),
-    ``SOURCE`` (ranged reads of the source) and ``COVERAGE`` (the coverage of the
-    current suite per callable).  The tools serve what Pynguin already has in memory
-    (the imported module); source files are read from disk at most once per run and
-    cached.  Requires an OpenAI-compatible endpoint that supports tool calling,
-    e.g. Ollama."""
-
-    context_tools_max_calls: int = 10
+    context_tools_max_calls: int | None = None
     """The maximum number of context-tool calls the ``LLM_HARNESS`` conversation may
-    make.  Once the budget is spent, the context tools are withdrawn from the
-    conversation and the model works with what it already retrieved (the harness
-    tools ``submit_tests``, ``run_search`` and ``finish`` stay available).  Set to
-    <= 0 to let the model decide (bounded by ``harness_max_turns``)."""
+    make.  The harness always offers all of them: ``get_module_outline``,
+    ``get_api_signatures``, ``get_docstrings``, ``read_module``,
+    ``get_coverage_overview``, ``get_function_coverage`` and ``find_symbol`` (see
+    :mod:`pynguin.large_language_model.tools`).  ``None`` (default) does not cap
+    the calls: the model decides, bounded by ``harness_max_turns``.  A number
+    withdraws the context tools from the conversation once the budget is spent;
+    the harness tools ``submit_tests``, ``run_search`` and ``finish`` stay
+    available either way."""
 
     harness_search: Algorithm | None = None
     """The search tool of the ``LLM_HARNESS`` algorithm.  ``None`` (default) does not

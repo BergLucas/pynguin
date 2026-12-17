@@ -191,6 +191,24 @@ def test_failed_turn_ends_conversation(agent, toolkit, handlers):
     handlers["finish"].assert_not_called()
 
 
+def test_no_default_call_budget(agent, toolkit, handlers):
+    # context_tools_max_calls defaults to None: the model decides, nothing is
+    # withdrawn.
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {})]),
+        _assistant(tool_calls=[("read_module", {})]),
+        _assistant(tool_calls=[("read_module", {})]),
+        _assistant(tool_calls=[("finish", {})]),
+    ]
+    schemas = [{"type": "function", "function": {"name": "finish"}}]
+    _content, finished = _run(agent, toolkit, handlers, schemas=schemas)
+
+    assert finished
+    assert toolkit.call.call_count == 3
+    for turn in agent.requests:
+        assert "read_module" in [schema["function"]["name"] for schema in turn.tools]
+
+
 def test_context_tool_budget_withdraws_context_tools_only(agent, toolkit, handlers, monkeypatch):
     monkeypatch.setattr(config.configuration.large_language_model, "context_tools_max_calls", 1)
     agent.script[:] = [

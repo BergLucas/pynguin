@@ -64,23 +64,21 @@ def test_serialize_tool_calls_missing_attribute():
 
 def test_tools_unavailable_when_module_not_imported(monkeypatch):
     monkeypatch.setattr(config.configuration, "module_name", "never_imported_mod")
-    monkeypatch.setattr(
-        config.configuration.large_language_model, "context_tools", list(config.ContextTool)
-    )
     # Without an imported module the tools have nothing to serve.
     assert not context_tools_enabled()
 
 
-def test_tool_instructions_list_enabled_tools(sample_module, monkeypatch):
+def test_tool_instructions_describe_all_tools(sample_module):
     assert callable(sample_module.f)
-    monkeypatch.setattr(
-        config.configuration.large_language_model,
-        "context_tools",
-        [config.ContextTool.OUTLINE, config.ContextTool.DOCSTRING],
-    )
     assert context_tools_enabled()
     text = get_context_tool_instructions()
-    assert "get_module_outline" in text
-    assert "get_docstrings" in text
-    assert "read_module" not in text
-    assert "get_api_signatures" not in text
+    for name in (
+        "get_coverage_overview",
+        "get_function_coverage",
+        "find_symbol",
+        "read_module",
+        "get_docstrings",
+        "get_module_outline",
+        "get_api_signatures",
+    ):
+        assert name in text

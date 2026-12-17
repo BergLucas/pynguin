@@ -199,10 +199,8 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             module_context=seed_module_context(),
             visibility_instructions=get_visibility_instructions(),
         )
-        toolkit = None
-        if llm_config.context_tools:
-            candidate = ModuleContextTools.for_module_under_test()
-            toolkit = candidate if candidate.available else None
+        candidate = ModuleContextTools.for_module_under_test()
+        toolkit: ModuleContextTools | None = candidate if candidate.available else None
         handlers: dict[str, Any] = {
             "submit_tests": self._tool_submit_tests,
             "finish": self._tool_finish,

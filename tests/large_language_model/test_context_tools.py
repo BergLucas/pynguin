@@ -108,7 +108,7 @@ def test_docstring_does_not_run_module_getattr(toolkit):
 
 
 def test_read_module_numbered_range(toolkit):
-    out = toolkit.read_module(start_line=6, end_line=14)
+    out = toolkit.read_module(offset=6, limit=9)
     assert "   6 |" in out
     assert "def add(a, b):" in out
     assert "return a + b" in out
@@ -123,40 +123,31 @@ def test_outline_header_shows_size(toolkit, tmp_path):
     assert "read_module" in out
 
 
-def test_read_module_without_range_reads_default_window(toolkit, monkeypatch):
-    # No special-casing of small modules: no bounds means the default window
-    # from line 1, whatever the module's size.
-    monkeypatch.setattr("pynguin.large_language_model.tools.DEFAULT_LINES", 8)
+def test_read_module_default_window_and_cap(toolkit, monkeypatch):
+    # offset/limit semantics: with no arguments the read starts at line 1 and
+    # ends at the cap, and an over-large limit is clamped to the cap.
+    monkeypatch.setattr("pynguin.large_language_model.tools.MAX_LINES", 8)
     out = toolkit.read_module()
+    assert "   1 |" in out
     assert "def add(a, b):" in out
-    assert "class Calc:" not in out  # cut at the window, not the file's end
-    # A range still reads what it says.
-    ranged = toolkit.read_module(start_line=1, end_line=22)
-    assert "class Calc:" in ranged
+    assert "class Calc:" not in out  # cut at the cap, not the file's end
+    out = toolkit.read_module(offset=7, limit=10_000)
+    assert "   7 |" in out
+    assert len([line for line in out.splitlines() if "|" in line]) == 8
 
 
-def test_read_module_start_only_reads_default_window(toolkit):
+def test_read_module_offset_without_limit(toolkit):
     total = len(toolkit._source_lines(toolkit._module))
-    out = toolkit.read_module(start_line=1)
+    out = toolkit.read_module(offset=8)
     lines = [line for line in out.splitlines() if "|" in line]
-    assert len(lines) == total  # start 1 with no end reaches the file's end
-    out = toolkit.read_module(start_line=8)
-    lines = [line for line in out.splitlines() if "|" in line]
-    assert len(lines) == total - 7  # to the end of the file, within the 80-line window
+    # From the offset to the file's end (22 lines < the 400-line cap).
+    assert len(lines) == total - 7
     assert "   8 |" in out
 
 
-def test_read_module_range_clamped(toolkit):
-    out = toolkit.read_module(start_line=6, end_line=14)
-    assert "   6 |" in out
-    assert "  14 |" in out
-    assert "class Calc" not in out
-
-
-def test_read_module_budget(toolkit):
-    out = toolkit.read_module(start_line=1, end_line=10_000)
-    body = [line for line in out.splitlines() if "|" in line and not line.startswith("#")]
-    assert len(body) <= 150
+def test_read_module_offset_past_end(toolkit):
+    out = toolkit.read_module(offset=10_000)
+    assert "out of range" in out
 
 
 def test_read_module_grep(toolkit):
@@ -192,7 +183,7 @@ def test_no_module_under_test_means_no_context():
 
 
 def test_source_file_read_once_and_cached(toolkit, monkeypatch):
-    toolkit.read_module(start_line=1, end_line=3)
+    toolkit.read_module(offset=1, limit=3)
     assert len(toolkit._sources) == 1
 
     # Once cached, the file is never touched again: break reading and it still works.
@@ -200,7 +191,7 @@ def test_source_file_read_once_and_cached(toolkit, monkeypatch):
         raise AssertionError("the source file must only be read once")
 
     monkeypatch.setattr("pathlib.Path.read_text", broken)
-    out = toolkit.read_module(start_line=4, end_line=6)
+    out = toolkit.read_module(offset=4, limit=3)
     assert "|" in out
 
 
@@ -214,7 +205,7 @@ def test_dispatch_only_reaches_known_tools(toolkit):
 
 
 def test_dispatch_reports_errors_to_model(toolkit):
-    out = toolkit.call("read_module", {"start_line": "abc"})
+    out = toolkit.call("read_module", {"offset": "abc"})
     assert "must be integers" in out
 
 

@@ -613,10 +613,10 @@ def get_context_tool_instructions() -> str:
         "full dotted name, module and line range, across the project "
         "modules; use it when a name is ambiguous, then pass the answer's "
         "module to the other tools.",
-        "- `read_module(start_line=N, end_line=M)` reads at most "
-        f"{MAX_LINES} numbered source lines of the module under test; target "
-        "the read with the outline's line numbers. Use it for bodies you "
-        "cannot infer.",
+        "- `read_module(offset=N, limit=M)` reads numbered source lines of the "
+        f"module under test, at most {MAX_LINES} at a time; target the offset "
+        "with the outline's line numbers and prefer one read at the limit over "
+        "several small ones. Use it for bodies you cannot infer.",
         "- `get_docstrings(symbols=[...])` returns the docstrings of named "
         "symbols; use it to learn intended behaviour and exceptions.",
         "- `get_module_outline(module=...)` outlines ANOTHER already imported "

@@ -119,14 +119,14 @@ def _run(agent, toolkit, handlers, schemas=None, max_turns=10):
 
 def test_conversation_serves_harness_and_context_tools(agent, toolkit, handlers):
     agent.script[:] = [
-        _assistant(tool_calls=[("read_module", {"start_line": 1})]),
+        _assistant(tool_calls=[("read_module", {"offset": 1})]),
         _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
         _assistant(tool_calls=[("finish", {})]),
     ]
     _content, finished = _run(agent, toolkit, handlers)
 
     assert finished
-    toolkit.call.assert_called_once_with("read_module", {"start_line": 1})
+    toolkit.call.assert_called_once_with("read_module", {"offset": 1})
     handlers["submit_tests"].assert_called_once_with({"code": "def test_f(): pass"})
     handlers["finish"].assert_called_once_with({})
     # The conversation is persistent: every later turn carries all earlier messages.
@@ -216,9 +216,9 @@ def test_no_default_call_budget(agent, toolkit, handlers):
     # context_tools_max_calls defaults to None: the model decides, nothing is
     # withdrawn.
     agent.script[:] = [
-        _assistant(tool_calls=[("read_module", {"start_line": 1})]),
-        _assistant(tool_calls=[("read_module", {"start_line": 11})]),
-        _assistant(tool_calls=[("read_module", {"start_line": 21})]),
+        _assistant(tool_calls=[("read_module", {"offset": 1})]),
+        _assistant(tool_calls=[("read_module", {"offset": 11})]),
+        _assistant(tool_calls=[("read_module", {"offset": 21})]),
         _assistant(tool_calls=[("finish", {})]),
     ]
     schemas = [{"type": "function", "function": {"name": "finish"}}]

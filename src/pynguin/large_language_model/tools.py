@@ -48,11 +48,11 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
-#: Lines a ``read_module`` call returns by default when no range is given.
-DEFAULT_LINES = 80
-#: Maximum number of lines a single ``read_module`` call returns. 400 lines is
-#: roughly 15k characters of context, a comfortable fraction of the 64k-token
-#: context the study's endpoints serve (OLLAMA_CONTEXT_LENGTH).
+#: Lines a ``read_module`` call returns by default, and the maximum a single call
+#: returns (following the Read tools of coding agents: one generous limit that is
+#: both the default and the cap, so reads come large rather than in many small
+#: slices). 400 lines is roughly 15k characters of context, a comfortable fraction
+#: of the 64k-token context the study's endpoints serve (OLLAMA_CONTEXT_LENGTH).
 MAX_LINES = 400
 #: Each returned line is truncated to this many characters.
 MAX_LINE_LEN = 400
@@ -195,23 +195,20 @@ _TOOL_SCHEMA_ENTRIES: list[dict | list[dict]] = [
     _tool(
         "read_module",
         "Read numbered lines from the source file of a project module; lines "
-        f"longer than {MAX_LINE_LEN} characters are truncated. With no line "
-        f"bounds you get the first {DEFAULT_LINES} lines; with only start_line, "
-        f"{DEFAULT_LINES} lines from it; a range of at most {MAX_LINES} lines "
-        "otherwise. Use the outline's line numbers to target the range, or grep.",
+        f"longer than {MAX_LINE_LEN} characters are truncated. `offset` is the "
+        f"line to start reading from and `limit` how many lines to read; both "
+        f"omitted reads from the top of the file. A read never returns more "
+        f"than {MAX_LINES} lines, so prefer one read at the limit over several "
+        "small ones. Use the outline's line numbers for the offset, or grep.",
         {
             "module": _MODULE_ARG,
-            "start_line": {
+            "offset": {
                 "type": "integer",
-                "description": ("First line to read, 1-based; omit it to start at line 1."),
+                "description": "The line to start reading from (1-based).",
             },
-            "end_line": {
+            "limit": {
                 "type": "integer",
-                "description": (
-                    f"Last line to read. With only start_line given, "
-                    f"{DEFAULT_LINES} lines are read from it, never more than "
-                    f"{MAX_LINES}."
-                ),
+                "description": (f"How many lines to read, at most {MAX_LINES}."),
             },
             "grep": {
                 "type": "string",
@@ -506,17 +503,18 @@ class ModuleContextTools:
     def read_module(
         self,
         module: str | None = None,
-        start_line: int | None = None,
-        end_line: int | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
         grep: str = "",
     ) -> str:
         """Reads numbered lines from a project module's source file.
 
         Args:
             module: The module name; None for the module under test.
-            start_line: First line to read, 1-based; omit it to start at line 1.
-            end_line: Last line to read; omit it to end at :data:`DEFAULT_LINES`
-                lines after ``start_line``.
+            offset: The line to start reading from, 1-based; omit it to start at
+                line 1.
+            limit: How many lines to read; omit it for the default, and either
+                way capped at :data:`MAX_LINES`.
             grep: Only keep lines containing this text (case-insensitive).
 
         Returns:
@@ -529,13 +527,14 @@ class ModuleContextTools:
         if lines is None:
             return f"read_module: no source file available for {target.__name__}"
         try:
-            start = 1 if start_line is None else max(1, int(start_line))
-            end = start + DEFAULT_LINES - 1 if end_line is None else int(end_line)
+            start = 1 if offset is None else max(1, int(offset))
+            count = MAX_LINES if limit is None else max(1, int(limit))
         except (TypeError, ValueError):
-            return "error: start_line and end_line must be integers"
-        end = min(end, start + MAX_LINES - 1, len(lines))
+            return "error: offset and limit must be integers"
+        count = min(count, MAX_LINES)
         if start > len(lines):
-            return f"(the file has {len(lines)} lines: start_line={start} is out of range)"
+            return f"(the file has {len(lines)} lines: offset={start} is out of range)"
+        end = min(start + count - 1, len(lines))
         return self._numbered(target, lines, start, end, grep)
 
     @staticmethod

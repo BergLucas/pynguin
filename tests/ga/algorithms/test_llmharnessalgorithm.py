@@ -388,6 +388,66 @@ def test_finish_guard_accepts_after_repeated_refusals(algorithm):
     assert algorithm._finish_guard() is not None
 
 
+def test_finish_guard_refuses_a_zero_submission_end_longer(algorithm):
+    # A session with measured work gets 2 refusals; a session that measured
+    # nothing keeps getting sent back to its first submit: an empty suite with
+    # budget left is not evidence the job is done.
+    algorithm.resources_left = lambda: True
+    algorithm._submissions = 0
+    for _ in range(harness_module._MAX_EMPTY_SESSION_REFUSALS):
+        message = algorithm._finish_guard("I cannot write tests for this module.")
+        assert message is not None
+        assert "not submitted any test" in message
+    assert algorithm._finish_guard("I cannot write tests for this module.") is None
+
+
+def test_edit_tools_nudge_after_unrun_edits(algorithm):
+    algorithm._suite_source = ""
+    for i in range(harness_module._UNRUN_EDIT_NUDGE - 1):
+        report = algorithm._tool_replace_test({
+            "name": f"test_{i}",
+            "code": f"def test_{i}():\n    pass\n",
+        })
+        assert "Next concrete step" not in report
+    last = harness_module._UNRUN_EDIT_NUDGE - 1
+    report = algorithm._tool_replace_test({
+        "name": f"test_{last}",
+        "code": f"def test_{last}():\n    pass\n",
+    })
+    assert "Next concrete step: call submit_suite now" in report
+    # A measured run resets the count: the next edit answers plainly again.
+    algorithm._unrun_edits = 0
+    report = algorithm._tool_edit({"find": "def test_0():", "replace": "def test_0v2():"})
+    assert "replaced it" in report
+    assert "Next concrete step" not in report
+
+
+def test_final_safety_run_executes_unrun_edits(algorithm):
+    algorithm._suite_source = "def test_a():\n    pass\n"
+    algorithm._unrun_edits = 2
+    captured: dict = {}
+
+    def fake_deserialize(code, **_kwargs):
+        captured["code"] = code
+        return _result(test_cases=1)
+
+    with (
+        patch.object(harness_module, "deserialize_code_to_testcases", side_effect=fake_deserialize),
+        patch.object(algorithm, "_refresh_coverage_snapshot"),
+        patch.object(harness_module, "TestCaseChromosome", MagicMock(spec=tcc.TestCaseChromosome)),
+    ):
+        algorithm._final_safety_run()
+    assert "def test_a" in captured["code"]
+    assert algorithm._submissions == 1
+    assert algorithm._unrun_edits == 0
+
+    # Nothing pending: no extra run.
+    algorithm._unrun_edits = 0
+    captured.clear()
+    algorithm._final_safety_run()
+    assert "code" not in captured
+
+
 def test_inline_preamble_moves_definitions_into_tests():
     source = (
         "import numpy as np\n"

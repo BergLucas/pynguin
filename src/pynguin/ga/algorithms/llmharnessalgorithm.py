@@ -65,6 +65,18 @@ _HARNESS_SEARCHES = (config.Algorithm.MOSA, config.Algorithm.DYNAMOSA)
 #: session: a weak model insists on ending, and refusing again only burns turns.
 _MAX_GUARD_REFUSALS = 2
 
+#: Finish attempts without any measured work between them that a session with
+#: zero submissions must survive before the guard accepts the end.  An answer
+#: that claims completion is not evidence (a coding agent's reviewer judges the
+#: tool results, not the claim); measured: a 27b model quit after 2 refusals
+#: with 41 of its 60 turns unspent and nothing submitted.
+_MAX_EMPTY_SESSION_REFUSALS = 5
+
+#: Suite edits after which the edit tools press the model to run them: a model
+#: that only edits never learns what its tests do (measured: 20 replace_test
+#: calls, 0 submits, an empty archive at the turn bound).
+_UNRUN_EDIT_NUDGE = 3
+
 #: Consecutive announcement-style endings ("I'll now write the tests...") the
 #: guard sends back without counting them as finish attempts: the model was not
 #: trying to end, it forgot to act; after this many it is treated as an end.
@@ -377,6 +389,10 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         self._search_kind: config.Algorithm | None = None
         self._submissions = 0
         self._search_calls = 0
+        # Suite edits since the last measured run (submit or search): the edit
+        # tools nudge past a bound, and a session that ends with a nonzero
+        # count gets one last safety run of the suite.
+        self._unrun_edits = 0
         # How many finish attempts the guard refused since the model last worked;
         # after _MAX_GUARD_REFUSALS more attempts it accepts the end.
         self._guard_refusals = 0
@@ -407,8 +423,30 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         finally:
             if hasattr(self.model, "cancel_all"):
                 self.model.cancel_all()
+        self._final_safety_run()
         stat.track_output_variable(RuntimeVariable.LLMOnlyIterations, self._iterations)
         return self._finalize_generation()
+
+    def _final_safety_run(self) -> None:
+        """Runs the suite one last time when the session ends on unrun edits.
+
+        A model can edit its suite until the turn budget runs out without ever
+        calling submit_suite (measured: 20 edit calls, 0 submits, an empty
+        archive exported).  Whatever it wrote is still the best candidate suite
+        the run has, so it gets measured once: executing is the harness's job,
+        and the archive keeps only what actually covers goals.
+        """
+        if not self._unrun_edits or not _test_function_names(self._suite_source):
+            return
+        self._logger.info(
+            "The conversation ended with %d unrun suite edits; running the"
+            " suite once before finalising.",
+            self._unrun_edits,
+        )
+        try:
+            self._tool_submit_suite({})
+        except Exception:  # noqa: BLE001
+            self._logger.warning("The final safety run failed", exc_info=True)
 
     def _run_conversation(self) -> None:
         """Opens the harness conversation and lets the model drive it."""
@@ -717,6 +755,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 chromosome.add_coverage_function(coverage_function)
             chromosomes.append(chromosome)
         self._submissions += 1
+        self._unrun_edits = 0
         # Back to work: the model may try to end again and get refused again.
         self._guard_refusals = 0
         self._announce_refusals = 0
@@ -783,6 +822,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             if updated is None:
                 return f"replace_test: no function {name} in your suite to delete."
             self._suite_source = updated
+            self._unrun_edits += 1
             return f"replace_test: deleted {name}. Call submit_suite to re-measure."
         raw = arguments.get("code")
         code = self.model.extract_python_code_from_llm_output(raw if isinstance(raw, str) else "")
@@ -816,7 +856,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 )
                 self._suite_source = f"{self._suite_source}{joiner}{code.strip()}\n"
                 total = len(_test_function_names(self._suite_source))
-                return (
+                return self._measured_later(
                     f"replace_test: added {name}; your suite has {total} test"
                     " functions. Call submit_suite to run them."
                 )
@@ -827,10 +867,33 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             )
         self._suite_source = updated
         total = len(_test_function_names(self._suite_source))
-        return (
+        return self._measured_later(
             f"replace_test: replaced {name}; your suite has {total} test"
             " functions. Call submit_suite to run them."
         )
+
+    def _measured_later(self, message: str) -> str:
+        """Counts one suite edit and pushes the model to run past a bound.
+
+        A model that only edits never gets a measurement back, so it never
+        learns what its tests do (measured: 20 edit calls in a row, 0 submits,
+        an empty archive at the turn bound).  The plain answer already names
+        submit_suite; past the bound that becomes the demanded next step.
+
+        Args:
+            message: The edit tool's result message.
+
+        Returns:
+            The message, with a stronger run instruction when edits piled up.
+        """
+        self._unrun_edits += 1
+        if self._unrun_edits >= _UNRUN_EDIT_NUDGE:
+            return (
+                f"{message}\nNext concrete step: call submit_suite now to run"
+                f" these {self._unrun_edits} unrun edits; their failures and"
+                " coverage are what your next edits should be based on."
+            )
+        return message
 
     def _tool_edit(self, arguments: dict) -> str:
         """Runs the ``edit`` tool: one exact find/replace in the suite source.
@@ -858,7 +921,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 " lines so it matches exactly one place."
             )
         self._suite_source = self._suite_source.replace(find, replace, 1)
-        return "edit: replaced it. Call submit_suite to run the suite again."
+        return self._measured_later("edit: replaced it. Call submit_suite to run the suite again.")
 
     def _tool_run_probe(self, arguments: dict) -> str:
         """Runs the ``run_probe`` tool: a throwaway snippet in the SUT environment.
@@ -976,6 +1039,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 break
             ran += 1
             self._search_calls += 1
+            self._unrun_edits = 0
             self.after_search_iteration(self.create_test_suite(self._archive.solutions))
         self._refresh_coverage_snapshot()
 
@@ -1015,11 +1079,6 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         """
         if not self.resources_left():
             return None
-        if self._guard_refusals >= _MAX_GUARD_REFUSALS:
-            # The model insists on ending: refusing again only burns turns
-            # (measured with a weak model: 14 refusals in a row, then the
-            # search timeout ended the run with the same empty suite anyway).
-            return None
         announcement = bool(_ANNOUNCEMENT_RE.search(text or ""))
         if announcement and self._announce_refusals < _MAX_ANNOUNCEMENT_REFUSALS:
             # "I'll now write the tests..." is not an attempt to end: the model
@@ -1044,14 +1103,24 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         uncovered = len(self._archive.uncovered_goals)
         if uncovered == 0:
             return None
-        if not self._submissions and not self._search_calls:
+        empty = not self._submissions and not self._search_calls
+        # The bound on insisting endings follows the evidence, not a flat count
+        # (like a coding agent's reviewer, which judges what the session
+        # measured, not the model's claim): a session that measured work is
+        # ended after _MAX_GUARD_REFUSALS refusals, an empty one after
+        # _MAX_EMPTY_SESSION_REFUSALS, because zero submissions with budget
+        # left is never a completed job (measured: a 27b model ended after 2
+        # refusals, 41 turns of budget unspent, nothing submitted).
+        if self._guard_refusals > (_MAX_EMPTY_SESSION_REFUSALS if empty else _MAX_GUARD_REFUSALS):
+            return None
+        if empty:
             return (
                 "You have not submitted any test yet, so the suite is empty and"
-                " nothing is covered. Start small: write one test for one"
-                " uncovered callable you already read with replace_test(name,"
-                " code), then run it with submit_suite and continue from what it"
-                " reported. If you cannot write any, answer without a tool call"
-                " once more to end the session."
+                " nothing is covered: that answer ends a run with no evidence"
+                " it could have gone further. Start small: write one test for"
+                " one uncovered callable you already read with replace_test"
+                "(name, code), then run it with submit_suite and continue from"
+                " what it reported."
             )
         pending = len(_test_function_names(self._suite_source))
         unrun = (

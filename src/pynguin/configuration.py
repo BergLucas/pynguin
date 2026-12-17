@@ -45,6 +45,13 @@ class Algorithm(str, enum.Enum):
     The LLM-authored assertions are kept; Pynguin generates no assertions and does not
     minimise the tests."""
 
+    LLM_HARNESS = "LLM_HARNESS"
+    """Drive an LLM as an agentic test-generation harness: one persistent conversation
+    in which the model submits test suites, sees their execution results and coverage,
+    reads the module through the context tools, and may invoke the genetic search for a
+    budget of generations (``large_language_model.harness_search``).  The submitted
+    tests are deserialised, executed and measured like those of the other algorithms."""
+
     MIO = "MIO"
     """The MIO test suite generation algorithm (cf. Andrea Arcuri. Many Independent
     Objective (MIO) Algorithm for Test Suite Generation.  Proc. SBSE 2017)."""
@@ -1444,6 +1451,24 @@ class LLMConfiguration:
     ``get_function_coverage``, resolves names with ``find_symbol`` and pages the
     overview with ``skip``; without the snapshot the prompts simply carry no
     coverage section."""
+
+    harness_search: Algorithm | None = None
+    """The search tool of the ``LLM_HARNESS`` algorithm.  ``None`` (default) does not
+    offer it: the harness only reads, submits and executes tests.  An algorithm value
+    (``MOSA`` or ``DYNAMOSA``) offers the ``run_search`` tool with that algorithm as
+    the default, which the model may override per call; each call evolves the harness's
+    own population and archive for at most ``harness_search_generations`` generations
+    and reports the coverage gain.  The genetic algorithm the harness runs is separate
+    from ``Algorithm.LLM_HARNESS`` itself, which generates no search of its own."""
+
+    harness_search_generations: int = 50
+    """The default and maximum number of generations a ``run_search`` call of the
+    ``LLM_HARNESS`` algorithm may run, within the overall search budget."""
+
+    harness_max_turns: int = 60
+    """The maximum number of assistant turns of the ``LLM_HARNESS`` conversation,
+    counting turns with tool calls and the final answer.  Bounds the agent loop
+    independently of the tool-call budget."""
 
     max_retries: int = 8
     """The maximum number of retries for LLM requests."""

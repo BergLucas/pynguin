@@ -1455,7 +1455,7 @@ def finalize_generation_result(  # noqa: C901, PLR0917
     """
     _track_search_metrics(algorithm, generation_result, coverage_metrics)
 
-    if config.configuration.algorithm == config.Algorithm.LLM:
+    if config.configuration.algorithm in {config.Algorithm.LLM, config.Algorithm.LLM_HARNESS}:
         # The LLM-only baseline keeps its tests as the LLM wrote them: no generated
         # assertions and no minimisation, only the LLM assertions that do not hold go.
         _remove_non_holding_llm_assertions(executor, generation_result)

@@ -1,0 +1,235 @@
+# This file is part of Pynguin.
+#
+# SPDX-FileCopyrightText: 2019–2026 Pynguin Contributors
+#
+# SPDX-License-Identifier: MIT
+#
+"""Tests for the persistent tool-calling conversation of the LLM harness."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+import pynguin.configuration as config
+from pynguin.large_language_model.llmagent import LLMAgent
+from pynguin.large_language_model.prompts.harnessprompt import HarnessPrompt
+from pynguin.large_language_model.request import RenderedRequest
+
+
+def _assistant(content=None, tool_calls=None):
+    calls = [
+        SimpleNamespace(
+            id=f"call_{i}",
+            function=SimpleNamespace(name=name, arguments=json.dumps(args)),
+        )
+        for i, (name, args) in enumerate(tool_calls or [])
+    ]
+    return SimpleNamespace(content=content, tool_calls=calls)
+
+
+def _request():
+    return RenderedRequest(
+        messages=[
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "write tests"},
+        ],
+        model="fake-model",
+        temperature=0.0,
+    )
+
+
+def _prompt():
+    return HarnessPrompt(
+        module_name="m",
+        module_path="m.py",
+        tool_instructions="",
+        search_instructions="",
+        module_context="overview",
+    )
+
+
+@pytest.fixture
+def agent():
+    """An agent whose client serves the scripted turns and snapshots every turn.
+
+    ``agent.script`` holds the scripted assistant messages; ``agent.turns`` records
+    a copy of the conversation as it was when each turn was sent.
+    """
+    instance = LLMAgent.__new__(LLMAgent)
+    instance._model_name = "fake-model"
+    instance._llm_calls_counter = 0
+    instance._llm_calls_timer = 0
+    instance._llm_calls_with_no_python_code = 0
+    instance._llm_input_tokens = 0
+    instance._llm_output_tokens = 0
+    instance._reported_stats = {}
+    instance._llm_logical_queries = 0
+    instance._llm_endpoint_requests = 0
+    instance._llm_cache_hits = 0
+    instance.script = []
+    instance.turns = []
+    instance.requests = []
+
+    def _send_turn(request, messages, usage=None):  # noqa: ARG001
+        instance.turns.append(list(messages))
+        instance.requests.append(request)
+        return instance.script.pop(0)
+
+    instance._client = MagicMock()
+    instance._client.send_turn.side_effect = _send_turn
+    instance._client.get_usage.return_value = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "calls_with_no_python_code": 0,
+        "endpoint_requests": 0,
+    }
+    return instance
+
+
+@pytest.fixture
+def toolkit():
+    toolkit = MagicMock()
+    toolkit.schemas.return_value = [{"type": "function", "function": {"name": "read_module"}}]
+    toolkit.call.return_value = "1 | def f(x): ..."
+    return toolkit
+
+
+@pytest.fixture
+def handlers():
+    return {
+        "submit_tests": MagicMock(return_value="1 test runs, goals 1/3."),
+        "finish": MagicMock(return_value="done"),
+    }
+
+
+def _run(agent, toolkit, handlers, schemas=None, max_turns=10):
+    return agent.run_harness(
+        _request(),
+        _prompt(),
+        toolkit,
+        schemas if schemas is not None else [],
+        handlers,
+        max_turns=max_turns,
+    )
+
+
+def test_conversation_serves_harness_and_context_tools(agent, toolkit, handlers):
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"start_line": 1})]),
+        _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
+        _assistant(tool_calls=[("finish", {})]),
+    ]
+    _content, finished = _run(agent, toolkit, handlers)
+
+    assert finished
+    toolkit.call.assert_called_once_with("read_module", {"start_line": 1})
+    handlers["submit_tests"].assert_called_once_with({"code": "def test_f(): pass"})
+    handlers["finish"].assert_called_once_with({})
+    # The conversation is persistent: every later turn carries all earlier messages.
+    roles = [message["role"] for message in agent.turns[-1]]
+    assert roles == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
+    ]
+
+
+def test_plain_answer_with_code_is_submitted(agent, toolkit, handlers):
+    agent.script[:] = [
+        _assistant(content="```python\ndef test_f(): pass\n```"),
+        _assistant(tool_calls=[("finish", {})]),
+    ]
+    _content, finished = _run(agent, toolkit, handlers)
+
+    assert finished
+    handlers["submit_tests"].assert_called_once_with({"code": "```python\ndef test_f(): pass\n```"})
+
+
+def test_plain_answer_without_code_is_nudged_then_ends(agent, toolkit, handlers, monkeypatch):
+    monkeypatch.setattr("pynguin.large_language_model.llmagent._MAX_EMPTY_ANSWER_NUDGES", 1)
+    agent.script[:] = [
+        _assistant(content="I will write the tests now."),
+        _assistant(content="Still thinking."),
+    ]
+    content, finished = _run(agent, toolkit, handlers)
+
+    assert not finished
+    assert content == "Still thinking."
+    handlers["submit_tests"].assert_not_called()
+    assert agent.turns[1][-1]["role"] == "user"
+
+
+def test_finish_stops_even_with_more_turns_budget(agent, toolkit, handlers):
+    agent.script[:] = [_assistant(tool_calls=[("finish", {})])]
+    _content, finished = _run(agent, toolkit, handlers)
+
+    assert finished
+    assert len(agent.turns) == 1
+
+
+def test_turn_bound_without_finish(agent, toolkit, handlers):
+    agent.script[:] = [_assistant(tool_calls=[("submit_tests", {"code": "x"})])] * 3
+    _content, finished = _run(agent, toolkit, handlers, max_turns=3)
+
+    assert not finished
+    assert len(agent.turns) == 3
+
+
+def test_failed_turn_ends_conversation(agent, toolkit, handlers):
+    agent.script[:] = [None]
+    content, finished = _run(agent, toolkit, handlers)
+
+    assert not finished
+    assert content is None
+    handlers["finish"].assert_not_called()
+
+
+def test_context_tool_budget_withdraws_context_tools_only(agent, toolkit, handlers, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "context_tools_max_calls", 1)
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {})]),
+        _assistant(tool_calls=[("read_module", {})]),
+        _assistant(tool_calls=[("finish", {})]),
+    ]
+    schemas = [{"type": "function", "function": {"name": "finish"}}]
+    _content, finished = _run(agent, toolkit, handlers, schemas=schemas)
+
+    assert finished
+    toolkit.call.assert_called_once()
+    # The second read was refused, but finish (a harness tool) still worked.
+    assert "exhausted" in agent.turns[2][-1]["content"]
+    # The third turn was offered the harness tools only.
+    third_tools = [schema["function"]["name"] for schema in agent.requests[2].tools]
+    assert third_tools == ["finish"]
+
+
+def test_handler_exception_becomes_tool_result(agent, toolkit, handlers):
+    handlers["submit_tests"].side_effect = RuntimeError("kaboom")
+    agent.script[:] = [
+        _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
+        _assistant(tool_calls=[("finish", {})]),
+    ]
+    _content, finished = _run(agent, toolkit, handlers)
+
+    assert finished
+    answer = agent.turns[1][-1]
+    assert answer["role"] == "tool"
+    assert "kaboom" in answer["content"]
+
+
+def test_unknown_tool_gets_notice(agent, toolkit, handlers):
+    agent.script[:] = [
+        _assistant(tool_calls=[("frobnicate", {})]),
+        _assistant(tool_calls=[("finish", {})]),
+    ]
+    _content, finished = _run(agent, toolkit, handlers)
+
+    assert finished
+    assert "Unknown tool" in agent.turns[1][-1]["content"]

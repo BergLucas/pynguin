@@ -117,7 +117,7 @@ class LLMGeneration:
         return self.parts or (self,)
 
 
-def _track_statement_ratio(result: DeserializationResult) -> None:
+def track_statement_ratio(result: DeserializationResult) -> None:
     """Adds a parse result to the run-wide ``LLMParsedStatementRatio``.
 
     Args:
@@ -302,7 +302,7 @@ class LLMTestCaseHandler:
         stat.track_output_variable(
             RuntimeVariable.LLMImportNamesDropped, deserialization_result.import_names_dropped
         )
-        _track_statement_ratio(deserialization_result)
+        track_statement_ratio(deserialization_result)
 
         return llm_test_cases_str, deserialization_result
 

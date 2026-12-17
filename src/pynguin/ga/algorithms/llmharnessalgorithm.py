@@ -1,0 +1,509 @@
+#  This file is part of Pynguin.
+#
+#  SPDX-FileCopyrightText: 2019–2026 Pynguin Contributors
+#
+#  SPDX-License-Identifier: MIT
+#
+"""Provides the LLM harness: an agentic test-generation loop driven by Pynguin tools."""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING, Any
+
+import pynguin.configuration as config
+import pynguin.utils.statistics.stats as stat
+from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm, _GoalsManager
+from pynguin.ga.algorithms.llmonlyalgorithm import LLMOnlyAlgorithm
+from pynguin.ga.algorithms.llmosalgorithm import describe_failing_tests, search_deadline
+from pynguin.ga.algorithms.mosaalgorithm import MOSAAlgorithm
+from pynguin.ga.testcasechromosome import TestCaseChromosome
+from pynguin.large_language_model.llmagent import (
+    get_context_tool_instructions,
+    get_importable_module_path,
+    get_visibility_instructions,
+    seed_module_context,
+)
+from pynguin.large_language_model.llmtestcasehandler import (
+    LLMGeneration,
+    track_statement_ratio,
+)
+from pynguin.large_language_model.parsing.deserializer import (
+    Disposition,
+    ParseStatus,
+    deserialize_code_to_testcases,
+)
+from pynguin.large_language_model.prompts.harnessprompt import HarnessPrompt
+from pynguin.large_language_model.tools import ModuleContextTools
+from pynguin.utils.report import get_coverage_report, record_coverage_report
+from pynguin.utils.statistics.runtimevariable import RuntimeVariable
+
+if TYPE_CHECKING:
+    import pynguin.ga.testsuitechromosome as tsc
+    from pynguin.ga.algorithms.abstractmosaalgorithm import AbstractMOSAAlgorithm
+    from pynguin.ga.algorithms.archive import CoverageArchive
+    from pynguin.ga.chromosomefactory import ChromosomeFactory
+
+_logger = logging.getLogger(__name__)
+
+# The searches the harness can run on its own population: MOSA ranks against the
+# archive's uncovered goals, DynaMOSA selects them dynamically; both over the
+# shared archive, which is what makes a later submission blend with the search's
+# tests.  MIO and the suite-level algorithms need machinery the harness does not
+# share, so they are not offered.
+_HARNESS_SEARCHES = (config.Algorithm.MOSA, config.Algorithm.DYNAMOSA)
+
+
+def _harness_tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    """Builds an OpenAI function-calling schema for one harness tool.
+
+    Args:
+        name: The tool name.
+        description: What the model sees as the tool's purpose.
+        properties: The JSON-schema of the tool's properties.
+        required: Names of the required properties.
+
+    Returns:
+        The tool schema in OpenAI chat-completions format.
+    """
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        },
+    }
+
+
+class _EmbeddedSearchMixin:
+    """Shared bootstrap for the searches the harness runs on its own archive.
+
+    Mixed in before a MOSA/DynaMOSA algorithm class, whose public wiring the
+    harness performs with the shared components (executor, archive, factory, ...).
+    The population starts from the harness archive so the search evolves the tests
+    the model has already contributed; random chromosomes fill the rest.
+    """
+
+    if TYPE_CHECKING:
+        _archive: CoverageArchive
+        _chromosome_factory: ChromosomeFactory
+        _population: list[TestCaseChromosome]
+
+    def bootstrap(self) -> None:
+        """Seeds the initial population from the archive solutions."""
+        self._population = [chromosome.clone() for chromosome in self._archive.solutions]
+        while len(self._population) < config.configuration.search_algorithm.population:
+            self._population.append(self._chromosome_factory.get_chromosome())
+
+
+class _EmbeddedMOSA(_EmbeddedSearchMixin, MOSAAlgorithm):
+    """MOSA over the harness's population and archive."""
+
+
+class _EmbeddedDynaMOSA(_EmbeddedSearchMixin, DynaMOSAAlgorithm):
+    """DynaMOSA over the harness's population and archive."""
+
+    def bootstrap(self) -> None:
+        """Seeds the population and sets up the dynamic goal selection."""
+        super().bootstrap()
+        self._goals_manager = _GoalsManager(
+            self._test_case_fitness_functions,
+            self._archive,
+            self._executor.subject_properties,
+        )
+        self._goals_manager.update(self._population)
+        fronts = self._ranking_function.compute_ranking_assignment(
+            self._population, self._goals_manager.current_goals
+        )
+        self._init_speciation(fronts)
+
+
+_EMBEDDED_SEARCHES: dict[config.Algorithm, type] = {
+    config.Algorithm.MOSA: _EmbeddedMOSA,
+    config.Algorithm.DYNAMOSA: _EmbeddedDynaMOSA,
+}
+
+
+class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
+    """Drives an LLM as an agentic test-generation harness.
+
+    One persistent conversation spans the whole generation: the model reads the
+    module through the context tools, submits test suites that Pynguin deserialises,
+    executes and measures (with the failures and the coverage gain reported back into
+    the conversation), and -- when ``large_language_model.harness_search`` is set --
+    asks for a genetic search over the tests it has contributed so far.  The
+    conversation ends when the model calls ``finish`` or the turn or search budget is
+    used up; the suite is whatever the archive kept from all submissions and search
+    generations.
+    """
+
+    _logger = logging.getLogger(__name__)
+
+    def __init__(self) -> None:  # noqa: D107
+        super().__init__()
+        self._search: Any | None = None
+        self._search_kind: config.Algorithm | None = None
+        self._submissions = 0
+        self._search_calls = 0
+
+    # ------------------------------------------------------------------
+    # The search main loop
+    # ------------------------------------------------------------------
+
+    def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
+        self.before_search_start()
+        self.model.set_search_deadline(search_deadline(getattr(self, "_stopping_conditions", ())))
+        self._number_of_goals = len(self._test_case_fitness_functions)
+        stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
+        self._reset_llm_statistics()
+        self.before_first_search_iteration(self.create_test_suite(self._archive.solutions))
+        try:
+            self._run_conversation()
+        finally:
+            if hasattr(self.model, "cancel_all"):
+                self.model.cancel_all()
+        stat.track_output_variable(RuntimeVariable.LLMOnlyIterations, self._iterations)
+        return self._finalize_generation()
+
+    def _run_conversation(self) -> None:
+        """Opens the harness conversation and lets the model drive it."""
+        llm_config = config.configuration.large_language_model
+        prompt = HarnessPrompt(
+            module_name=config.configuration.module_name,
+            module_path=get_importable_module_path(),
+            tool_instructions=get_context_tool_instructions(),
+            search_instructions=self._search_instructions(),
+            module_context=seed_module_context(),
+            visibility_instructions=get_visibility_instructions(),
+        )
+        toolkit = None
+        if llm_config.context_tools:
+            candidate = ModuleContextTools.for_module_under_test()
+            toolkit = candidate if candidate.available else None
+        handlers: dict[str, Any] = {
+            "submit_tests": self._tool_submit_tests,
+            "finish": self._tool_finish,
+        }
+        schemas = self._harness_tool_schemas()
+        if llm_config.harness_search is not None:
+            handlers["run_search"] = self._tool_run_search
+        _logger.info(
+            "Starting the LLM harness conversation (%d tools, search: %s).",
+            len(schemas),
+            llm_config.harness_search,
+        )
+        self.model.run_harness(
+            prompt.render_request(),
+            prompt,
+            toolkit,
+            schemas,
+            handlers,
+            max_turns=llm_config.harness_max_turns,
+        )
+
+    # ------------------------------------------------------------------
+    # Tool schemas and instructions
+    # ------------------------------------------------------------------
+
+    def _default_search(self) -> config.Algorithm:
+        """The configured default search algorithm, clamped to what is runnable.
+
+        Returns:
+            ``large_language_model.harness_search``, or MOSA when it names something
+            the harness cannot run in place.
+        """
+        default = config.configuration.large_language_model.harness_search
+        if default not in _HARNESS_SEARCHES:
+            self._logger.warning(
+                "harness_search=%s cannot be run by the harness; defaulting to MOSA.",
+                default,
+            )
+            return config.Algorithm.MOSA
+        return default
+
+    def _harness_tool_schemas(self) -> list[dict]:
+        """The OpenAI schemas of the harness tools for the current configuration.
+
+        Returns:
+            ``submit_tests`` and ``finish``, plus ``run_search`` when
+            ``large_language_model.harness_search`` is set.
+        """
+        llm_config = config.configuration.large_language_model
+        schemas = [
+            _harness_tool(
+                "submit_tests",
+                "Submit a pytest test suite: Pynguin deserialises it, executes every"
+                " test, keeps the working ones in your suite and reports how many"
+                " goals and how much coverage the suite now reaches, plus the exact"
+                " error of every test that failed. Submit often with a few focused"
+                " tests instead of rarely with everything.",
+                {
+                    "code": {
+                        "type": "string",
+                        "description": (
+                            "The test-suite source: imports and test_ functions,"
+                            " inside a ```python block or plain code."
+                        ),
+                    }
+                },
+                ["code"],
+            ),
+            _harness_tool(
+                "finish",
+                "End the session: the tests submitted so far form the final suite."
+                " Only call this when you cannot improve coverage any further.",
+                {},
+                [],
+            ),
+        ]
+        if llm_config.harness_search is not None:
+            names = " or ".join(algorithm.value for algorithm in _HARNESS_SEARCHES)
+            schemas.insert(
+                1,
+                _harness_tool(
+                    "run_search",
+                    "Let a genetic search mutate and recombine the tests your suite"
+                    " contains so far, for a number of generations, and report the"
+                    " coverage it gained. Useful when your own submissions stop"
+                    " finding new coverage. The improved suite is kept: your next"
+                    " submissions and coverage views include the search's tests.",
+                    {
+                        "generations": {
+                            "type": "integer",
+                            "description": (
+                                f"How many generations to run (default and maximum"
+                                f" {llm_config.harness_search_generations})."
+                            ),
+                        },
+                        "algorithm": {
+                            "type": "string",
+                            "enum": [algorithm.value for algorithm in _HARNESS_SEARCHES],
+                            "description": (
+                                f"Which search ({names}); default"
+                                f" {self._default_search().value}. MOSA keeps a fixed"
+                                " goal set, DYNAMOSA unfolds goals as tests cover"
+                                " them."
+                            ),
+                        },
+                    },
+                    [],
+                ),
+            )
+        return schemas
+
+    def _search_instructions(self) -> str:
+        """Describes the harness tools in prose for the system prompt.
+
+        Returns:
+            The instructions.
+        """
+        llm_config = config.configuration.large_language_model
+        lines = [
+            "Harness tools (Pynguin runs them and tells you the result):",
+            "- `submit_tests(code)` runs your pytest suite and reports which tests"
+            " ran, the goals and coverage the whole suite now reaches, and the exact"
+            " error of every test that failed. A failing submission costs you nothing"
+            " but this round: fix it and submit again.",
+        ]
+        if llm_config.harness_search is not None:
+            names = " or ".join(algorithm.value for algorithm in _HARNESS_SEARCHES)
+            lines.append(
+                f"- `run_search(generations?, algorithm?)` evolves your current suite"
+                f" with a genetic search (up to"
+                f" {llm_config.harness_search_generations} generations; algorithm"
+                f" {names}, default {self._default_search().value}) and reports the"
+                " coverage gained. Call it when your own tests stop adding coverage,"
+                " then target what is still uncovered."
+            )
+        lines.append(
+            "- `finish()` ends the session when you are done; every test you"
+            " submitted is part of the final suite regardless."
+        )
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # Tool handlers
+    # ------------------------------------------------------------------
+
+    def _tool_submit_tests(self, arguments: dict) -> str:
+        """Runs the ``submit_tests`` tool: deserialise, execute, measure, report back.
+
+        Args:
+            arguments: The JSON-decoded tool arguments (``code``).
+
+        Returns:
+            The result message for the model.
+        """
+        raw = arguments.get("code")
+        python_code = self.model.extract_python_code_from_llm_output(
+            raw if isinstance(raw, str) else ""
+        )
+        if not python_code.strip():
+            return "submit_tests: `code` contained no Python code."
+        result = deserialize_code_to_testcases(
+            python_code,
+            test_cluster=self._test_cluster,
+            create_assertions=True,
+        )
+        if result.status is ParseStatus.UNPARSEABLE:
+            return (
+                "submit_tests: the code does not parse as Python, nothing was run."
+                " Check syntax (indentation, unterminated brackets/strings), fix it"
+                " and submit again."
+            )
+        if not result.test_cases:
+            return (
+                "submit_tests: no test functions found. Define module-level"
+                " functions named test_<name> and submit again."
+            )
+        track_statement_ratio(result)
+        chromosomes = []
+        for test_case in result.test_cases:
+            chromosome = TestCaseChromosome(test_case=test_case, test_factory=self._test_factory)
+            for fitness_function in self._test_case_fitness_functions:
+                chromosome.add_fitness_function(fitness_function)
+            for coverage_function in self._test_suite_coverage_functions:
+                chromosome.add_coverage_function(coverage_function)
+            chromosomes.append(chromosome)
+        self._submissions += 1
+        # response=None: a failing submission is not repaired in the background, the
+        # model sees the failures in this tool result and fixes them itself.
+        self._integrate(LLMGeneration(chromosomes=chromosomes))
+        self._refresh_coverage_snapshot()
+
+        dropped = ", ".join(
+            f"{disposition.value}={result.counts[disposition]}"
+            for disposition in Disposition
+            if result.counts[disposition] and disposition is not Disposition.ADMITTED
+        )
+        parts = [
+            f"Submitted {len(chromosomes)} test functions"
+            + (f" (statement dispositions: {dropped})." if dropped else ".")
+        ]
+        parts.append(self._coverage_summary())
+        if self._last_failures:
+            parts.extend(describe_failing_tests(self._last_failures))
+        return "\n".join(parts)
+
+    def _build_search(self, algorithm: config.Algorithm) -> AbstractMOSAAlgorithm:
+        """Creates the embedded search over the harness's components and archive.
+
+        Args:
+            algorithm: Which search to build.
+
+        Returns:
+            The bootstrapped search instance.
+        """
+        strategy = _EMBEDDED_SEARCHES[algorithm]()
+        strategy.executor = self._executor
+        strategy.test_cluster = self._test_cluster
+        strategy.test_factory = self._test_factory
+        strategy.archive = self._archive
+        strategy.branch_goal_pool = self._branch_goal_pool
+        strategy.test_case_fitness_functions = self._test_case_fitness_functions
+        strategy.test_suite_fitness_functions = self._test_suite_fitness_functions
+        strategy.test_suite_coverage_functions = self._test_suite_coverage_functions
+        strategy.chromosome_factory = self._chromosome_factory
+        strategy.selection_function = self._selection_function
+        strategy.crossover_function = self._crossover_function
+        strategy.ranking_function = self._ranking_function
+        strategy.stopping_conditions = self._stopping_conditions
+        strategy.bootstrap()
+        return strategy
+
+    def _tool_run_search(self, arguments: dict) -> str:
+        """Runs the ``run_search`` tool: embedded genetic search over the archive.
+
+        Args:
+            arguments: The JSON-decoded tool arguments (``generations``,
+                ``algorithm``).
+
+        Returns:
+            The result message for the model.
+        """
+        llm_config = config.configuration.large_language_model
+        algorithm = self._default_search()
+        requested = str(arguments.get("algorithm") or "").upper()
+        if requested:
+            try:
+                algorithm = config.Algorithm(requested)
+            except ValueError:
+                names = " or ".join(a.value for a in _HARNESS_SEARCHES)
+                return f"run_search: unknown algorithm {requested!r}; use {names}."
+            if algorithm not in _HARNESS_SEARCHES:
+                names = " or ".join(a.value for a in _HARNESS_SEARCHES)
+                return f"run_search: {algorithm.value} is not available here; use {names}."
+        limit = max(1, llm_config.harness_search_generations)
+        try:
+            generations = min(int(arguments.get("generations") or limit), limit)
+        except (TypeError, ValueError):
+            generations = limit
+
+        if not self._archive.solutions:
+            return (
+                "run_search: your suite has no working test yet, so there is nothing"
+                " to evolve. Submit at least one working test first."
+            )
+        if self._search is None or self._search_kind is not algorithm:
+            self._search = self._build_search(algorithm)
+            self._search_kind = algorithm
+
+        goals_before = len(self._archive.covered_goals)
+        tests_before = len(self._archive.solutions)
+        ran = 0
+        while ran < generations and self.resources_left() and self._archive.uncovered_goals:
+            try:
+                self._search.evolve()
+            except Exception:  # noqa: BLE001
+                self._logger.warning(
+                    "The embedded %s search stopped early.", algorithm, exc_info=True
+                )
+                break
+            ran += 1
+            self._search_calls += 1
+            self.after_search_iteration(self.create_test_suite(self._archive.solutions))
+        self._refresh_coverage_snapshot()
+
+        goals_after = len(self._archive.covered_goals)
+        tests_after = len(self._archive.solutions)
+        delta = goals_after - goals_before
+        return (
+            f"{algorithm.value} ran {ran} of {generations} generations:"
+            f" goals {goals_before}/{self._number_of_goals} -> {goals_after}"
+            f"/{self._number_of_goals} ({delta:+d}), suite {tests_before} ->"
+            f" {tests_after} tests. "
+            + self._coverage_summary()
+            + " Look at what is still uncovered and write tests for it, or finish."
+        )
+
+    def _tool_finish(self, arguments: dict) -> str:
+        """Runs the ``finish`` tool; the agent loop ends after this result.
+
+        Args:
+            arguments: The JSON-decoded tool arguments (unused).
+
+        Returns:
+            The closing message for the model.
+        """
+        return (
+            f"Session finished after {self._submissions} submissions with"
+            f" {len(self._archive.solutions)} tests in the suite."
+        )
+
+    # ------------------------------------------------------------------
+    # Feedback helpers
+    # ------------------------------------------------------------------
+
+    def _refresh_coverage_snapshot(self) -> None:
+        """Records the archive suite's coverage as the context tools' latest snapshot."""
+        try:
+            report = get_coverage_report(
+                self.create_test_suite(self._archive.solutions),
+                self._executor.subject_properties,
+                set(config.configuration.search_algorithm.coverage_metrics),
+            )
+        except Exception:  # noqa: BLE001
+            _logger.debug("Could not refresh the coverage snapshot", exc_info=True)
+            return
+        record_coverage_report(report)

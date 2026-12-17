@@ -55,6 +55,9 @@ class CallPurpose(str, enum.Enum):
     PRODUCER = "producer"
     """Query for uncovered targets by the continuous producer during the search."""
 
+    HARNESS = "harness"
+    """One assistant turn of the LLM_HARNESS conversation (a tool call or the answer)."""
+
     REPAIR = "repair"
     """Follow-up asking the LLM to fix its previous response."""
 

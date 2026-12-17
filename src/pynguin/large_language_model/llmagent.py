@@ -99,6 +99,87 @@ _STATS_LOCK = threading.Lock()
 _MAX_EMPTY_ANSWER_NUDGES = 2
 
 
+@dataclasses.dataclass
+class _HarnessToolState:
+    """The tool side of the harness conversation: the offered schemas and their budgets.
+
+    The context tools share one call budget (``context_tools_max_calls``): once it
+    is spent they are withdrawn from the conversation and further calls are refused
+    with a notice, while the harness tools stay available so the model can still
+    work with what it has.
+    """
+
+    schemas: list[dict]
+    """The tool schemas currently offered with every turn."""
+
+    context_names: set[str]
+    """The names of the context tools (served from the toolkit)."""
+
+    handlers: dict[str, Any]
+    """The harness tool handlers, by name."""
+
+    toolkit: ModuleContextTools | None
+    """Serves the context tools, or None when they are not available."""
+
+    context_calls: int = 0
+    """How many context-tool calls have been served."""
+
+    context_withdrawn: bool = False
+    """Whether the context tools hit their budget and were withdrawn."""
+
+    def serve(self, calls: list[dict], messages: list[dict]) -> tuple[bool, list[dict]]:
+        """Serves one assistant turn's tool calls, appending the results to the messages.
+
+        Args:
+            calls: The serialised tool calls of the assistant message.
+            messages: The conversation; the tool results are appended to it.
+
+        Returns:
+            Whether one of the calls was ``finish``, and the tool-call log for the
+            trace (name, arguments, result size).
+        """
+        max_calls = config.configuration.large_language_model.context_tools_max_calls
+        log: list[dict] = []
+        finished = False
+        for call in calls:
+            name = call["function"]["name"]
+            arguments = call["function"]["arguments"]
+            if name in self.context_names and self.context_withdrawn:
+                result = (
+                    f"Context-tool budget of {max_calls} calls exhausted: work on "
+                    "from what you already read, or run and submit tests."
+                )
+            else:
+                try:
+                    parsed = json.loads(arguments or "{}")
+                except json.JSONDecodeError:
+                    parsed = None
+                if name in self.handlers:
+                    try:
+                        result = str(
+                            self.handlers[name](parsed if isinstance(parsed, dict) else {})
+                        )
+                    except Exception as e:
+                        _logger.exception("Harness tool %s failed", name)
+                        result = f"{name} failed: {e!r}. Try again or call finish."
+                    finished = finished or name == "finish"
+                elif name in self.context_names and self.toolkit is not None:
+                    self.context_calls += 1
+                    result = self.toolkit.call(name, parsed)
+                    if max_calls > 0 and self.context_calls >= max_calls:
+                        self.context_withdrawn = True
+                        self.schemas = [
+                            schema
+                            for schema in self.schemas
+                            if schema["function"]["name"] not in self.context_names
+                        ]
+                else:
+                    result = f"Unknown tool {name!r}; use one of {sorted(self.handlers)}."
+            log.append({"name": name, "arguments": arguments[:500], "result_chars": len(result)})
+            messages.append(_tool_message(call["id"], result))
+        return finished, log
+
+
 def save_prompt_info_to_file(prompt_message: str, full_response: str):
     """Append a prompt and its response, with a timestamp, to a log file.
 
@@ -911,6 +992,179 @@ class LLMAgent:  # noqa: PLR0904
             max_turns,
         )
         return content, log
+
+    def run_harness(
+        self,
+        request: RenderedRequest,
+        prompt: Prompt,
+        toolkit: ModuleContextTools | None,
+        harness_schemas: list[dict],
+        handlers: dict[str, Any],
+        *,
+        max_turns: int,
+    ) -> tuple[str | None, bool]:
+        """Runs the persistent tool-calling conversation of the LLM harness.
+
+        Unlike :meth:`_run_tool_loop`, which serves one logical query and ends when
+        the model answers, this loop never ends the conversation on a plain answer:
+        the model drives the whole session through tool calls (``submit_tests``,
+        ``run_search``, ``finish``, see ``llmharnessalgorithm``), and the context
+        tools and the harness tools stay attached the whole time.  The conversation
+        grows by one assistant turn and its tool results per round, so the endpoint
+        can reuse its KV cache across turns; it ends when the model calls
+        ``finish``, when it produced no tool call twice in a row after a nudge, or
+        after ``max_turns``.
+
+        Each assistant turn is written to the LLM call trace as one record with
+        purpose ``harness`` and the log of the tool calls it led to.
+
+        Args:
+            request: The rendered first request (its model and sampling settings are
+                reused for every turn).
+            prompt: The prompt the conversation started from, for the trace.
+            toolkit: Serves the context tools, or None to offer only the harness
+                tools.
+            harness_schemas: The OpenAI schemas of the harness tools.
+            handlers: Maps a harness tool name to a callable that takes the
+                JSON-decoded arguments and returns the result string for the model.
+                The name ``finish`` ends the conversation after its result.
+            max_turns: The maximum number of assistant turns.
+
+        Returns:
+            The last text content of the conversation (None if no turn returned any),
+            and whether the model called ``finish``.
+        """
+        context_schemas = toolkit.schemas() if toolkit is not None else []
+        context_names = {schema["function"]["name"] for schema in context_schemas}
+        state = _HarnessToolState(
+            schemas=context_schemas + list(harness_schemas),
+            context_names=context_names,
+            handlers=handlers,
+            toolkit=toolkit,
+        )
+        messages: list[dict[str, Any]] = [dict(message) for message in request.messages]
+        content: str | None = None
+        nudges = 0
+
+        for _turn in range(max(2, max_turns)):
+            turn_request = dataclasses.replace(request, tools=state.schemas or None)
+            record = _new_record(turn_request, prompt, purpose=CallPurpose.HARNESS.value)
+            # A persistent conversation would put the whole history in every record:
+            # keep only the opening messages and the newest one.
+            if len(record.prompt) > 3:
+                record.prompt = record.prompt[:2] + record.prompt[-1:]
+            usage = CallUsage()
+            started = time.perf_counter()
+            message = self._send_harness_turn(turn_request, messages, usage)
+            if message is None:
+                self._finish_harness_turn(record, None, usage, started)
+                return content, False
+            calls = serialize_tool_calls(message)
+            content = message.content or content
+            record.response = message.content or ""
+
+            if not calls:
+                if "```" in (message.content or "") and "submit_tests" in handlers:
+                    # A model that writes its tests into a plain answer instead of
+                    # calling submit_tests is taken at its word.
+                    calls = [
+                        {
+                            "id": "auto",
+                            "type": "function",
+                            "function": {
+                                "name": "submit_tests",
+                                "arguments": json.dumps({"code": message.content}),
+                            },
+                        }
+                    ]
+                elif nudges < _MAX_EMPTY_ANSWER_NUDGES:
+                    nudges += 1
+                    messages.extend([
+                        {"role": "assistant", "content": message.content or ""},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Call one of the tools now: submit_tests with your"
+                                " tests, run_search, or finish."
+                            ),
+                        },
+                    ])
+                    self._finish_harness_turn(record, record.response, usage, started)
+                    continue
+                else:
+                    self._finish_harness_turn(record, record.response, usage, started)
+                    return content, False
+
+            messages.append({
+                "role": "assistant",
+                "content": message.content or "",
+                "tool_calls": calls,
+            })
+            finished, tool_log = state.serve(calls, messages)
+            if tool_log:
+                count(RuntimeVariable.LLMContextToolCalls, len(tool_log))
+            record.tool_calls = tool_log
+            self._finish_harness_turn(record, record.response, usage, started)
+            if finished:
+                return content, True
+
+        _logger.warning(
+            "The harness conversation reached its %d-turn bound without calling finish.",
+            max_turns,
+        )
+        return content, False
+
+    def _send_harness_turn(
+        self,
+        turn_request: RenderedRequest,
+        messages: list[dict[str, Any]],
+        usage: CallUsage,
+    ) -> Any | None:
+        """Sends one assistant turn of the harness conversation.
+
+        Args:
+            turn_request: The request for this turn (with the tools attached).
+            messages: The conversation so far.
+            usage: The per-call usage the client fills in.
+
+        Returns:
+            The assistant message, or None if the call failed.
+        """
+        self._llm_calls_counter += 1
+        self._llm_logical_queries += 1
+        start_time = time.time_ns()
+        try:
+            message = self._client.send_turn(turn_request, messages, usage=usage)
+        except Exception as e:  # noqa: BLE001
+            _note_error(usage, e)
+            _logger.error(
+                "An error occurred in the harness conversation. Model: %s, Error: %s",
+                self._model_name,
+                e,
+            )
+            message = None
+        self._llm_calls_timer += time.time_ns() - start_time
+        return message
+
+    def _finish_harness_turn(
+        self,
+        record: LLMCallRecord,
+        response: str | None,
+        usage: CallUsage,
+        started: float,
+    ) -> None:
+        """Counts and writes the trace record of one finished harness turn.
+
+        Args:
+            record: The record of the turn.
+            response: The turn's text response, or None if it failed.
+            usage: The per-turn usage the client filled in.
+            started: The ``time.perf_counter()`` value when the turn started.
+        """
+        self._sync_usage()
+        self._log_and_track_llm_stats()
+        _finish_record(record, response, usage, started)
+        write_record(record)
 
     def query_traced(
         self,

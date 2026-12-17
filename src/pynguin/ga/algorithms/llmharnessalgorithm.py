@@ -349,6 +349,9 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         lines = [
             "Harness tools: Pynguin runs them and answers in this conversation (see"
             " their schemas). Rules that govern them:",
+            "- Every answer you give must call a tool: a reply that only describes"
+            " what you will do next does nothing. Write the tests directly into"
+            " the `submit_tests(code=...)` call instead of announcing them.",
             "- Submit tests as you go instead of saving them for the end: the"
             " session ends at a hard deadline and only submitted tests survive."
             " A failing submission costs nothing but that round.",

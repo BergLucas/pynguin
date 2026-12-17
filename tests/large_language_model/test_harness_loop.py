@@ -211,6 +211,44 @@ def test_repeated_context_call_refused_until_suite_changes(agent, toolkit, handl
     assert "submit" in refused
 
 
+def test_repeated_refusals_withdraw_the_context_tools(agent, toolkit, handlers):
+    # A model that keeps repeating after the refusal loses the context tools:
+    # after MAX_REPEAT_REFUSALS consecutive refusals they are gone from the
+    # schemas and every further context call answers with the withdrawal notice.
+    calls = [("read_module", {})]
+    agent.script[:] = (
+        [_assistant(tool_calls=calls)]  # served
+        + [_assistant(tool_calls=calls)] * 3  # refusals; the 3rd withdraws
+        + [_assistant(tool_calls=calls)]  # answers with the withdrawal notice
+        + [_assistant(tool_calls=[("finish", {})])]
+    )
+    _content, finished = _run(agent, toolkit, handlers)
+
+    assert finished
+    assert toolkit.call.call_count == 1  # never served again
+    assert "already called" in agent.turns[2][-1]["content"]
+    assert "context tools are gone" in agent.turns[-1][-1]["content"]
+    # The withdrawn tools are gone from the schemas of the later turns (with no
+    # harness schemas in this test, that leaves no tools at all).
+    assert "read_module" in [s["function"]["name"] for s in agent.requests[0].tools]
+    assert not agent.requests[-1].tools
+
+
+def test_a_new_call_resets_the_repeat_counter(agent, toolkit, handlers):
+    # Alternating distinct calls never withdraws: only *consecutive* refusals count.
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": 1})]),  # served
+        _assistant(tool_calls=[("read_module", {"offset": 1})]),  # refused
+        _assistant(tool_calls=[("read_module", {"offset": 11})]),  # served, resets
+        _assistant(tool_calls=[("read_module", {"offset": 1})]),  # refused, not withdrawn
+        _assistant(tool_calls=[("finish", {})]),
+    ]
+    _content, finished = _run(agent, toolkit, handlers)
+    assert finished
+    assert toolkit.call.call_count == 2  # the repeats were refused, never withdrawn
+    assert "read_module" in [s["function"]["name"] for s in agent.requests[-1].tools]
+
+
 def test_no_default_call_budget(agent, toolkit, handlers):
     # context_tools_max_calls defaults to None: the model decides, nothing is
     # withdrawn.

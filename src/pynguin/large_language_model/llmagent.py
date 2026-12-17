@@ -92,6 +92,11 @@ _STATS_LOCK = threading.Lock()
 # any tool instead of submitting its tests.
 _MAX_EMPTY_ANSWER_NUDGES = 2
 
+# Consecutive refused repeat calls after which the context tools are withdrawn:
+# a model that keeps repeating a refused read (measured with small models: 50
+# identical calls in a row) has nothing more to learn from them.
+_MAX_REPEAT_REFUSALS = 3
+
 
 @dataclasses.dataclass
 class _HarnessToolState:
@@ -128,6 +133,13 @@ class _HarnessToolState:
     repeats are refused; ``submit_tests`` and ``run_search`` clear the set
     because they change what the coverage tools answer."""
 
+    repeat_refusals: int = 0
+    """How many context calls in a row were refused as repeats; once
+    ``_MAX_REPEAT_REFUSALS`` is reached the context tools are withdrawn."""
+
+    withdraw_notice: str = ""
+    """The message a withdrawn context call answers with, set when withdrawn."""
+
     def serve(self, calls: list[dict], messages: list[dict]) -> tuple[bool, list[dict]]:
         """Serves one assistant turn's tool calls, appending the results to the messages.
 
@@ -148,17 +160,14 @@ class _HarnessToolState:
             arguments = call["function"]["arguments"]
             key = f"{name}|{arguments or ''}"
             if name in self.context_names and self.context_withdrawn:
-                result = (
+                result = self.withdraw_notice or (
                     f"Context-tool budget of {max_calls} calls exhausted: work on "
                     "from what you already read, or run and submit tests."
                 )
             elif name in self.context_names and key in self.seen_context_calls:
-                result = (
-                    f"{name}: you already called this with these arguments and the "
-                    "answer is in this conversation; nothing changed since. Write "
-                    "and submit tests instead of re-reading."
-                )
+                result = self._refuse_repeat(name)
             else:
+                self.repeat_refusals = 0
                 try:
                     parsed = json.loads(arguments or "{}")
                 except json.JSONDecodeError:
@@ -191,6 +200,39 @@ class _HarnessToolState:
             log.append({"name": name, "arguments": arguments[:500], "result_chars": len(result)})
             messages.append(_tool_message(call["id"], result))
         return finished, log
+
+    def _refuse_repeat(self, name: str) -> str:
+        """Answers a context call that repeats an already-served one.
+
+        Counts the consecutive refusals; after ``_MAX_REPEAT_REFUSALS`` of them
+        the context tools are withdrawn: the model is looping on reads and has
+        nothing more to learn from them.
+
+        Args:
+            name: The repeated tool's name.
+
+        Returns:
+            The refusal, or the withdrawal, message.
+        """
+        self.repeat_refusals += 1
+        if self.repeat_refusals < _MAX_REPEAT_REFUSALS:
+            return (
+                f"{name}: you already called this with these arguments and the "
+                "answer is in this conversation; nothing changed since. Write "
+                "and submit tests instead of re-reading."
+            )
+        self.context_withdrawn = True
+        self.withdraw_notice = (
+            "You repeated refused reads: the context tools are gone from this "
+            "session. Write tests from what is already in this conversation and "
+            "submit them, or call finish."
+        )
+        self.schemas = [
+            schema
+            for schema in self.schemas
+            if schema["function"]["name"] not in self.context_names
+        ]
+        return self.withdraw_notice
 
 
 def save_prompt_info_to_file(prompt_message: str, full_response: str):

@@ -103,13 +103,28 @@ def test_search_tool_offered_only_with_config(algorithm):
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" not in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "budget_left"]
+    assert names == [
+        "submit_suite",
+        "read_suite",
+        "replace_test",
+        "edit",
+        "run_probe",
+        "budget_left",
+    ]
 
     config.configuration.large_language_model.harness_search = config.Algorithm.MOSA
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "run_search", "budget_left"]
+    assert names == [
+        "submit_suite",
+        "run_search",
+        "read_suite",
+        "replace_test",
+        "edit",
+        "run_probe",
+        "budget_left",
+    ]
 
 
 def _run_conversation_probe(algorithm) -> dict:
@@ -156,38 +171,38 @@ def test_generate_tests_runs_conversation(algorithm):
     algorithm.model.run_harness.assert_called_once()
 
 
-def test_submit_tests_executes_and_reports(algorithm):
+def test_submit_suite_executes_and_reports(algorithm):
     with (
         _patched_deserialize(_result()),
         patch.object(algorithm, "_refresh_coverage_snapshot"),
         patch.object(harness_module, "TestCaseChromosome", MagicMock(spec=tcc.TestCaseChromosome)),
     ):
-        report = algorithm._tool_submit_tests({"code": "def test_0(): pass\ndef test_1(): pass"})
+        report = algorithm._tool_submit_suite({"code": "def test_0(): pass\ndef test_1(): pass"})
 
-    assert report.startswith("Submitted 2 test functions")
+    assert report.startswith("Ran 2 test functions from your suite")
     assert "cover 1 of 3 goals" in report
     assert algorithm._iterations == 1
     assert algorithm._submissions == 1
     assert len(algorithm._archive.solutions) == 2
 
 
-def test_submit_tests_unparseable_runs_nothing(algorithm):
+def test_submit_suite_unparseable_runs_nothing(algorithm):
     with _patched_deserialize(_result(status=ParseStatus.UNPARSEABLE)):
-        report = algorithm._tool_submit_tests({"code": "def broken(:"})
+        report = algorithm._tool_submit_suite({"code": "def broken(:"})
 
     assert "does not parse" in report
     assert algorithm._submissions == 0
     assert algorithm._iterations == 0
 
 
-def test_submit_tests_without_code_or_tests(algorithm):
-    assert "no Python code" in algorithm._tool_submit_tests({})
-    assert "no Python code" in algorithm._tool_submit_tests({"code": "   "})
+def test_submit_suite_without_code_or_tests(algorithm):
+    assert "suite is empty" in algorithm._tool_submit_suite({})
+    assert "suite is empty" in algorithm._tool_submit_suite({"code": "   "})
     with _patched_deserialize(_result(test_cases=0)):
-        assert "no test functions" in algorithm._tool_submit_tests({"code": "x = 1"})
+        assert "no test functions" in algorithm._tool_submit_suite({"code": "x = 1"})
 
 
-def test_submit_tests_reports_failures(algorithm):
+def test_submit_suite_reports_failures(algorithm):
     results = iter([
         MagicMock(timeout=False, **{"has_test_exceptions.return_value": False}),
         MagicMock(
@@ -212,15 +227,23 @@ def test_submit_tests_reports_failures(algorithm):
             MagicMock(side_effect=chromosomes),
         ),
     ):
-        report = algorithm._tool_submit_tests({"code": "def test_0(): pass\ndef test_1(): pass"})
+        report = algorithm._tool_submit_suite({"code": "def test_0(): pass\ndef test_1(): pass"})
 
     assert "did not run cleanly" in report
     assert "ValueError" in report
 
 
+def _archive_solution(name: str = "test_a") -> MagicMock:
+    """An archive chromosome that renders back to editable source."""
+    solution = MagicMock()
+    solution.test_case.external_imports = []
+    solution.test_case.to_test_function.return_value.code = f"def {name}():\n    pass\n"
+    return solution
+
+
 def test_run_search_evolves_and_reports_gain(algorithm):
     config.configuration.large_language_model.harness_search = config.Algorithm.MOSA
-    algorithm._archive.solutions = [MagicMock()]
+    algorithm._archive.solutions = [_archive_solution()]
     strategy = MagicMock()
     searches = {config.Algorithm.MOSA: MagicMock(return_value=strategy)}
     with patch.dict(harness_module._EMBEDDED_SEARCHES, searches):
@@ -252,7 +275,7 @@ def test_run_search_without_tests(algorithm):
 def test_run_search_clamps_generations(algorithm):
     config.configuration.large_language_model.harness_search = config.Algorithm.MOSA
     config.configuration.large_language_model.harness_search_generations = 5
-    algorithm._archive.solutions = [MagicMock()]
+    algorithm._archive.solutions = [_archive_solution()]
     strategy = MagicMock()
     searches = {config.Algorithm.MOSA: MagicMock(return_value=strategy)}
     with patch.dict(harness_module._EMBEDDED_SEARCHES, searches):
@@ -290,6 +313,32 @@ def test_session_info_states_start_and_budget(algorithm):
     assert "budget_left()" in info
     today = datetime.datetime.now(datetime.timezone.utc).date()
     assert today.strftime("%Y-%m-%d") in info
+
+
+def test_finish_guard_sends_announcements_back_without_counting_them(algorithm):
+    # "I'll start by writing tests..." is not a finish attempt: it is refused
+    # without consuming the refusal budget, and points at replace_test/submit_suite.
+    algorithm.resources_left = lambda: True
+    algorithm._submissions = 0
+    for _ in range(harness_module._MAX_ANNOUNCEMENT_REFUSALS):
+        message = algorithm._finish_guard("I'll now write a comprehensive test suite.")
+        assert message is not None
+        assert "replace_test" in message
+        assert algorithm._guard_refusals == 0
+    # An announcement repeated past the bound counts as an end attempt again.
+    message = algorithm._finish_guard("I'll now write the tests.")
+    assert algorithm._guard_refusals == 1
+
+
+def test_finish_guard_points_at_unrun_suite_edits(algorithm):
+    # Suite functions that were written but never run: the guard says so.
+    algorithm.resources_left = lambda: True
+    algorithm._submissions = 0
+    algorithm._suite_source = "def test_a():\n    pass\n"
+    message = algorithm._finish_guard("I'll write some tests now.")
+    assert message is not None
+    assert "1 test functions that were never run" in message
+    assert "submit_suite" in message
 
 
 def test_finish_guard_ends_when_goals_are_covered(algorithm):
@@ -336,6 +385,85 @@ def test_finish_guard_accepts_after_repeated_refusals(algorithm):
     algorithm._submissions += 1
     algorithm._guard_refusals = 0
     assert algorithm._finish_guard() is not None
+
+
+def test_replace_test_replaces_one_function(algorithm):
+    algorithm._suite_source = "def test_a():\n    pass\n\ndef test_b():\n    pass\n"
+    report = algorithm._tool_replace_test({
+        "name": "test_b",
+        "code": "def test_b():\n    assert 1 == 1\n",
+    })
+    assert "replaced test_b" in report
+    assert "2 test" in report
+    assert "assert 1 == 1" in algorithm._suite_source
+    assert "def test_a():\n    pass" in algorithm._suite_source
+
+
+def test_replace_test_appends_new_function(algorithm):
+    algorithm._suite_source = "def test_a():\n    pass\n"
+    report = algorithm._tool_replace_test({
+        "name": "test_new",
+        "code": "def test_new():\n    assert 2 == 2\n",
+    })
+    assert "added test_new" in report
+    assert algorithm._suite_source.count("def test_new") == 1
+
+
+def test_replace_test_rejects_bad_replacement(algorithm):
+    algorithm._suite_source = "def test_a():\n    pass\n"
+    report = algorithm._tool_replace_test({"name": "test_a", "code": "def other():"})
+    assert "must be the full" in report
+    assert algorithm._suite_source == "def test_a():\n    pass\n"
+
+
+def test_replace_test_deletes(algorithm):
+    algorithm._suite_source = "def test_a():\n    pass\n\ndef test_b():\n    pass\n"
+    report = algorithm._tool_replace_test({"name": "test_a", "delete": True})
+    assert "deleted test_a" in report
+    assert "test_a" not in algorithm._suite_source
+
+
+def test_edit_replaces_unique_text(algorithm):
+    algorithm._suite_source = "import numpy as np\n\ndef test_a():\n    pass\n"
+    report = algorithm._tool_edit({"find": "import numpy", "replace": "import math"})
+    assert "replaced it" in report
+    assert "import math" in algorithm._suite_source
+
+
+def test_edit_rejects_ambiguous_or_missing_find(algorithm):
+    algorithm._suite_source = "def test_a():\n    pass\n\ndef test_b():\n    pass\n"
+    assert "not in your suite" in algorithm._tool_edit({"find": "xxx"})
+    assert "occurs 2 times" in algorithm._tool_edit({"find": "    pass"})
+
+
+def test_read_suite_shows_numbered_source(algorithm):
+    algorithm._suite_source = "def test_a():\n    pass\n"
+    report = algorithm._tool_read_suite({})
+    assert "1 | def test_a():" in report
+    assert "tests: test_a" in report
+
+
+def test_run_probe_reports_output_and_error(algorithm):
+    report = algorithm._tool_run_probe({"code": "print(1+1)"})
+    assert "exit=0" in report
+    assert "stdout:\n2" in report
+    report = algorithm._tool_run_probe({"code": "import sys; sys.exit(3)"})
+    assert "exit=3" in report
+
+
+def test_search_writes_tests_back_into_the_suite_source(algorithm):
+    config.configuration.large_language_model.harness_search = config.Algorithm.MOSA
+    solution = _archive_solution("test_evolved")
+    solution.test_case.external_imports = ["import numpy as np"]
+    algorithm._archive.solutions = [solution]
+    strategy = MagicMock()
+    with patch.dict(
+        harness_module._EMBEDDED_SEARCHES, {config.Algorithm.MOSA: MagicMock(return_value=strategy)}
+    ):
+        report = algorithm._tool_run_search({"generations": 1})
+    assert "read_suite" in report
+    assert "def test_evolved():" in algorithm._suite_source
+    assert "import numpy as np" in algorithm._suite_source
 
 
 def test_search_instructions_only_mention_run_search_when_configured(algorithm):

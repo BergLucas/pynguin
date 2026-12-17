@@ -8,8 +8,12 @@
 
 from __future__ import annotations
 
+import ast
 import datetime
 import logging
+import re
+import subprocess  # noqa: S404
+import sys
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -31,7 +35,6 @@ from pynguin.large_language_model.llmtestcasehandler import (
     track_statement_ratio,
 )
 from pynguin.large_language_model.parsing.deserializer import (
-    Disposition,
     ParseStatus,
     deserialize_code_to_testcases,
 )
@@ -61,6 +64,16 @@ _HARNESS_SEARCHES = (config.Algorithm.MOSA, config.Algorithm.DYNAMOSA)
 #: session: a weak model insists on ending, and refusing again only burns turns.
 _MAX_GUARD_REFUSALS = 2
 
+#: Consecutive announcement-style endings ("I'll now write the tests...") the
+#: guard sends back without counting them as finish attempts: the model was not
+#: trying to end, it forgot to act; after this many it is treated as an end.
+_MAX_ANNOUNCEMENT_REFUSALS = 2
+
+#: A plain answer that reads like an announcement rather than a completion claim.
+_ANNOUNCEMENT_RE = re.compile(
+    r"\b(i'?ll|i will|let me|now i|now let|time to|first,? i|next i)\b", re.IGNORECASE
+)
+
 
 def search_deadline(stopping_conditions: Iterable[StoppingCondition]) -> float | None:
     """The ``time.monotonic`` point the search time budget runs out at.
@@ -78,6 +91,128 @@ def search_deadline(stopping_conditions: Iterable[StoppingCondition]) -> float |
                 time.monotonic() + stopping_condition.limit() - stopping_condition.current_value()
             )
     return None
+
+
+def _test_function_names(source: str) -> list[str]:
+    """The module-level test function names of a suite source, in order.
+
+    Args:
+        source: The suite source code (may be empty or unparseable).
+
+    Returns:
+        The ``test_...`` function names, or an empty list when the source does
+        not parse.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    return [
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test")
+    ]
+
+
+def _test_function_span(source: str, name: str) -> tuple[int, int] | None:
+    """The line span of one module-level function of a suite source.
+
+    Args:
+        source: The suite source code.
+        name: The function name to locate.
+
+    Returns:
+        The ``(first, last)`` 1-based lines of the function including its
+        decorators, or None when it does not parse or is not there.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            first = min(
+                [node.lineno, *(d.lineno for d in node.decorator_list)], default=node.lineno
+            )
+            if node.end_lineno is None:
+                return None
+            return first, node.end_lineno
+    return None
+
+
+def _replace_function_body(source: str, name: str, code: str) -> str | None:
+    """Replaces one module-level function of a suite source with new code.
+
+    Args:
+        source: The suite source code.
+        name: The function to replace; it must exist in the source.
+        code: The source of the replacement function (a full ``def name(...)``).
+
+    Returns:
+        The new suite source, or None when the replacement does not parse as a
+        function with the same name.
+    """
+    span = _test_function_span(source, name)
+    if span is None:
+        return None
+    replacement = code.strip("\n")
+    try:
+        tree = ast.parse(replacement)
+    except SyntaxError:
+        return None
+    if not any(isinstance(node, ast.FunctionDef) and node.name == name for node in tree.body):
+        return None
+    lines = source.splitlines(keepends=True)
+    first, last = span
+    return "".join(lines[: first - 1]) + replacement + "\n" + "".join(lines[last:])
+
+
+def _delete_function(source: str, name: str) -> str | None:
+    """Deletes one module-level function of a suite source.
+
+    Args:
+        source: The suite source code.
+        name: The function to delete.
+
+    Returns:
+        The new suite source, or None when the source does not parse or the
+        function is not there.
+    """
+    span = _test_function_span(source, name)
+    if span is None:
+        return None
+    lines = source.splitlines(keepends=True)
+    first, last = span
+    return "".join(lines[: first - 1]) + "".join(lines[last:])
+
+
+def _render_archive_source(solutions: Iterable[Any]) -> str:
+    """Renders archive chromosomes back into one suite source.
+
+    The search's tests have no source in the conversation; this turns what the
+    archive kept into editable source again (imports first, then the test
+    functions), which is what re-synchronises the harness suite string after a
+    search.
+
+    Args:
+        solutions: The archive's chromosomes, in archive order.
+
+    Returns:
+        A suite source: the union of the tests' imports, then one function per
+        test. May be empty when there are no solutions.
+    """
+    imports: list[str] = []
+    bodies: list[str] = []
+    for index, solution in enumerate(solutions):
+        test_case = solution.test_case
+        for import_code in test_case.external_imports:
+            if import_code not in imports:
+                imports.append(import_code)
+        bodies.append(test_case.to_test_function(index).code.strip())
+    if not bodies:
+        return ""
+    header = "\n".join(imports)
+    return f"{header}\n\n" + "\n\n".join(bodies) if header else "\n\n".join(bodies)
 
 
 def _harness_tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -155,10 +290,12 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
     """Drives an LLM as an agentic test-generation harness.
 
     One persistent conversation spans the whole generation: the model reads the
-    module through the context tools, submits test suites that Pynguin deserialises,
-    executes and measures (with the failures and the coverage gain reported back into
-    the conversation), and -- when ``large_language_model.harness_search`` is set --
-    asks for a genetic search over the tests it has contributed so far.  The
+    module through the context tools, probes the API with throwaway snippets, and
+    maintains its test suite as a source string it edits function by function
+    (``replace_test``, ``edit``) and runs through ``submit_suite``, with the
+    failures and the coverage gain reported back into the conversation.  When
+    ``large_language_model.harness_search`` is set, a genetic search can mutate
+    the archive's tests; its result is rendered back into the suite source.  The
     conversation ends when the model answers without calling a tool (accepted by
     the finish guard once the goals are covered or nothing can be gained), or
     when the turn or search budget is used up; the suite is whatever the archive
@@ -176,6 +313,13 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         # How many finish attempts the guard refused since the model last worked;
         # after _MAX_GUARD_REFUSALS more attempts it accepts the end.
         self._guard_refusals = 0
+        # How many announcement-style endings ("I'll now write...") the guard was
+        # sent back without a refusal count; further ones count normally.
+        self._announce_refusals = 0
+        # The model's test suite as source code: the single view the edit tools
+        # work on. It is only deserialised and executed by submit_suite, and it
+        # is re-rendered from the archive after a search.
+        self._suite_source = ""
         # The time.monotonic point the search budget runs out at (None: no cap).
         self._deadline: float | None = None
 
@@ -213,7 +357,11 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         candidate = ModuleContextTools.for_module_under_test()
         toolkit: ModuleContextTools | None = candidate if candidate.available else None
         handlers: dict[str, Any] = {
-            "submit_tests": self._tool_submit_tests,
+            "submit_suite": self._tool_submit_suite,
+            "read_suite": self._tool_read_suite,
+            "replace_test": self._tool_replace_test,
+            "edit": self._tool_edit,
+            "run_probe": self._tool_run_probe,
             "budget_left": self._tool_budget_left,
         }
         schemas = self._harness_tool_schemas()
@@ -258,24 +406,105 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         """The OpenAI schemas of the harness tools for the current configuration.
 
         Returns:
-            ``submit_tests``, plus ``run_search`` when
-            ``large_language_model.harness_search`` is set.
+            ``submit_suite``, the edit tools (``replace_test``, ``edit``,
+            ``read_suite``), ``run_probe``, ``budget_left``, plus ``run_search``
+            when ``large_language_model.harness_search`` is set.
         """
         llm_config = config.configuration.large_language_model
         schemas = [
             _harness_tool(
-                "submit_tests",
-                "Submit a pytest test suite: Pynguin deserialises it, executes every"
-                " test, keeps the working ones in your suite and reports how many"
-                " goals and how much coverage the suite now reaches, plus the exact"
-                " error of every test that failed. Submit often with a few focused"
-                " tests instead of rarely with everything.",
+                "submit_suite",
+                "Run your test suite: Pynguin deserialises the current suite"
+                " source, executes every test, records the working ones and"
+                " reports how many goals and how much coverage the suite now"
+                " reaches, plus the exact error of every test that failed. Pass"
+                " `code` to set the suite source first (first suite, or a"
+                " wholesale rewrite); without `code` it runs the source you built"
+                " with replace_test/`edit`. Submit again after every few"
+                " edits: only submitted tests survive the session's deadline.",
                 {
                     "code": {
                         "type": "string",
                         "description": (
-                            "The test-suite source: imports and test_ functions,"
-                            " inside a ```python block or plain code."
+                            "Optional: the full new suite source (imports and"
+                            " test_ functions) to store before running it."
+                        ),
+                    }
+                },
+                [],
+            ),
+            _harness_tool(
+                "read_suite",
+                "Read your current test suite source: its imports and test"
+                " functions, as you last wrote it, with line numbers. Also shows"
+                " which functions ran cleanly at the last submit_suite.",
+                {
+                    "offset": {
+                        "type": "integer",
+                        "description": "First line to show (1-based, default 1).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "How many lines to show (default and cap 400).",
+                    },
+                },
+                [],
+            ),
+            _harness_tool(
+                "replace_test",
+                "Replace one test function of your suite, or add one (a name not"
+                " in the suite yet is appended). Give the full new function,"
+                " starting with `def <name>(...)`. This is how you fix a failing"
+                " test: replace only that function, not the whole suite.",
+                {
+                    "name": {
+                        "type": "string",
+                        "description": "The test function to replace or add.",
+                    },
+                    "code": {
+                        "type": "string",
+                        "description": (
+                            "The full function source, inside a ```python block or plain code."
+                        ),
+                    },
+                    "delete": {
+                        "type": "boolean",
+                        "description": ("True deletes the function instead of replacing it."),
+                    },
+                },
+                ["name"],
+            ),
+            _harness_tool(
+                "edit",
+                "Find and replace exact text in your suite source: for imports,"
+                " constants, or a small change inside a test function. The find"
+                " text must match exactly once (add context if it does not), so"
+                " this cannot silently rewrite the wrong test.",
+                {
+                    "find": {
+                        "type": "string",
+                        "description": "The exact current text to replace.",
+                    },
+                    "replace": {
+                        "type": "string",
+                        "description": "The text to put in its place.",
+                    },
+                },
+                ["find", "replace"],
+            ),
+            _harness_tool(
+                "run_probe",
+                "Execute a throwaway Python snippet in the same environment as"
+                " your tests and report its stdout and traceback. Use it BEFORE"
+                " writing a test to check what a callable really accepts and"
+                " returns (signatures, types, exceptions, attribute names): a"
+                " probe is free, a guessed submission wastes a round.",
+                {
+                    "code": {
+                        "type": "string",
+                        "description": (
+                            "The snippet to execute, inside a ```python block or"
+                            " plain code. Import the module under test yourself."
                         ),
                     }
                 },
@@ -298,11 +527,12 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 1,
                 _harness_tool(
                     "run_search",
-                    "Let a genetic search mutate and recombine the tests your suite"
-                    " contains so far, for a number of generations, and report the"
-                    " coverage it gained. Useful when your own submissions stop"
-                    " finding new coverage. The improved suite is kept: your next"
-                    " submissions and coverage views include the search's tests.",
+                    "Let a genetic search mutate and recombine the tests that ran"
+                    " at your last submit_suite, for a number of generations, and"
+                    " report the coverage it gained. Useful when your own edits"
+                    " stop finding new coverage. The search's improved tests are"
+                    " written back into your suite source: read_suite shows them"
+                    " and you can edit them like your own.",
                     {
                         "generations": {
                             "type": "integer",
@@ -340,21 +570,30 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         """
         lines = [
             "Harness tools: Pynguin runs them and answers in this conversation (see"
-            " their schemas). Rules that govern them:",
+            " their schemas). Your test suite is a source file you own: create it"
+            " with `submit_suite(code=...)`, change it with `replace_test` (one"
+            " function at a time) or `edit` (exact find/replace), and run it with"
+            " `submit_suite`. Rules that govern them:",
             "- Do the work with tool calls, not with prose: describing the tests"
             " you plan to write does nothing, write them directly into the"
-            " `submit_tests(code=...)` call.",
-            "- Submit tests as you go instead of saving them for the end: the"
+            " `replace_test(name=..., code=...)` call.",
+            "- Probe before you guess: `run_probe(code=...)` runs a throwaway"
+            " snippet and shows its output and traceback; use it to check what a"
+            " callable really accepts and returns before writing a test for it.",
+            "- Run the suite as you go instead of saving tests for the end: the"
             " session ends at a hard deadline and only submitted tests survive."
-            " A failing submission costs nothing but that round.",
+            " A failing test costs nothing but the fix, and `replace_test` fixes"
+            " one function without rewriting the suite.",
             "- Before writing a big suite or running a search, check"
             " `budget_left` (it also reports your generation speed) and size the"
             " work to what is still affordable.",
         ]
         if config.configuration.large_language_model.harness_search is not None:
             lines.append(
-                "- Call `run_search` when your own submissions stop finding new"
-                " coverage, then aim your next tests at what it left uncovered."
+                "- Call `run_search` when your own tests stop finding new"
+                " coverage; its improved tests are written back into your suite"
+                " source (read_suite shows them), then aim your next tests at"
+                " what it left uncovered."
             )
         return "\n".join(lines)
 
@@ -362,21 +601,27 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
     # Tool handlers
     # ------------------------------------------------------------------
 
-    def _tool_submit_tests(self, arguments: dict) -> str:
-        """Runs the ``submit_tests`` tool: deserialise, execute, measure, report back.
+    def _tool_submit_suite(self, arguments: dict) -> str:
+        """Runs the ``submit_suite`` tool: run the suite source, measure, report back.
+
+        With ``code`` the suite source is set first (first suite or wholesale
+        rewrite); without it the stored source is run as-is.
 
         Args:
-            arguments: The JSON-decoded tool arguments (``code``).
+            arguments: The JSON-decoded tool arguments (optional ``code``).
 
         Returns:
             The result message for the model.
         """
         raw = arguments.get("code")
-        python_code = self.model.extract_python_code_from_llm_output(
-            raw if isinstance(raw, str) else ""
-        )
+        if isinstance(raw, str) and raw.strip():
+            self._suite_source = self.model.extract_python_code_from_llm_output(raw)
+        python_code = self._suite_source
         if not python_code.strip():
-            return "submit_tests: `code` contained no Python code."
+            return (
+                "submit_suite: your suite is empty. Pass the suite source in"
+                " `code`, or build it with replace_test first."
+            )
         result = deserialize_code_to_testcases(
             python_code,
             test_cluster=self._test_cluster,
@@ -384,14 +629,16 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         )
         if result.status is ParseStatus.UNPARSEABLE:
             return (
-                "submit_tests: the code does not parse as Python, nothing was run."
-                " Check syntax (indentation, unterminated brackets/strings), fix it"
-                " and submit again."
+                "submit_suite: your suite source does not parse as Python, nothing"
+                " was run. Fix the syntax (indentation, unterminated"
+                " brackets/strings) with `edit` or replace_test and submit"
+                " again."
             )
         if not result.test_cases:
             return (
-                "submit_tests: no test functions found. Define module-level"
-                " functions named test_<name> and submit again."
+                "submit_suite: no test functions found in your suite. Define"
+                " module-level functions named test_<name> (add one with"
+                " replace_test) and submit again."
             )
         track_statement_ratio(result)
         chromosomes = []
@@ -405,23 +652,185 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         self._submissions += 1
         # Back to work: the model may try to end again and get refused again.
         self._guard_refusals = 0
+        self._announce_refusals = 0
         # response=None: a failing submission is not repaired in the background, the
         # model sees the failures in this tool result and fixes them itself.
         self._integrate(LLMGeneration(chromosomes=chromosomes))
         self._refresh_coverage_snapshot()
 
-        dropped = ", ".join(
-            f"{disposition.value}={result.counts[disposition]}"
-            for disposition in Disposition
-            if result.counts[disposition] and disposition is not Disposition.ADMITTED
-        )
         parts = [
-            f"Submitted {len(chromosomes)} test functions"
-            + (f" (statement dispositions: {dropped})." if dropped else ".")
+            f"Ran {len(chromosomes)} test functions from your suite"
+            f" ({len(self._archive.solutions)} work and are kept by Pynguin)."
         ]
         parts.append(self._coverage_summary())
         if self._last_failures:
+            parts.append(
+                "Fix each failing test with replace_test(name, code): the"
+                " function's source is below with its exact error."
+            )
             parts.extend(describe_failing_tests(self._last_failures))
+        return "\n".join(parts)
+
+    def _tool_read_suite(self, arguments: dict) -> str:
+        """Runs the ``read_suite`` tool: the suite source with line numbers.
+
+        Args:
+            arguments: The JSON-decoded tool arguments (``offset``, ``limit``).
+
+        Returns:
+            The numbered suite source, or a notice when it is still empty.
+        """
+        if not self._suite_source.strip():
+            return (
+                "read_suite: your suite is empty. Write the first test with"
+                " replace_test(name, code), then submit_suite to run it."
+            )
+        lines = self._suite_source.splitlines()
+        try:
+            offset = max(1, int(arguments.get("offset") or 1))
+            limit = min(400, max(1, int(arguments.get("limit") or 400)))
+        except (TypeError, ValueError):
+            offset, limit = 1, 400
+        page = lines[offset - 1 : offset - 1 + limit]
+        numbered = "\n".join(f"{offset + i:>4} | {line}" for i, line in enumerate(page))
+        rest = len(lines) - (offset - 1 + len(page))
+        tail = f"\n[{rest} more lines: read_suite(offset={offset + len(page)})]" if rest > 0 else ""
+        names = ", ".join(_test_function_names(self._suite_source)) or "(none yet)"
+        return f"Your suite ({len(lines)} lines; tests: {names}):\n{numbered}{tail}"
+
+    def _tool_replace_test(self, arguments: dict) -> str:
+        """Runs the ``replace_test`` tool: replace, add, or delete one test function.
+
+        Args:
+            arguments: The JSON-decoded tool arguments (``name``, ``code``,
+                optional ``delete``).
+
+        Returns:
+            The result message for the model.
+        """
+        name = str(arguments.get("name") or "").strip()
+        if not name:
+            return "replace_test: pass the `name` of the test function."
+        if arguments.get("delete"):
+            updated = _delete_function(self._suite_source, name)
+            if updated is None:
+                return f"replace_test: no function {name} in your suite to delete."
+            self._suite_source = updated
+            return f"replace_test: deleted {name}. Call submit_suite to re-measure."
+        raw = arguments.get("code")
+        code = self.model.extract_python_code_from_llm_output(raw if isinstance(raw, str) else "")
+        if not code.strip():
+            return (
+                f"replace_test: `code` must hold the full function, starting with `def {name}():`."
+            )
+        updated = _replace_function_body(self._suite_source, name, code)
+        if updated is None:
+            span_missing = _test_function_span(self._suite_source, name) is None
+            if span_missing:
+                # New test: append it after validating its shape.
+                try:
+                    tree = ast.parse(code)
+                except SyntaxError as error:
+                    return (
+                        f"replace_test: the new function does not parse ({error});"
+                        " nothing was changed."
+                    )
+                if not any(
+                    isinstance(node, ast.FunctionDef) and node.name == name for node in tree.body
+                ):
+                    return (
+                        f"replace_test: `code` must define {name} itself, starting"
+                        f" with `def {name}():`."
+                    )
+                joiner = (
+                    ""
+                    if not self._suite_source or self._suite_source.endswith("\n\n")
+                    else ("\n" if self._suite_source.endswith("\n") else "\n\n")
+                )
+                self._suite_source = f"{self._suite_source}{joiner}{code.strip()}\n"
+                total = len(_test_function_names(self._suite_source))
+                return (
+                    f"replace_test: added {name}; your suite has {total} test"
+                    " functions. Call submit_suite to run them."
+                )
+            return (
+                f"replace_test: the replacement for {name} must be the full"
+                f" function `def {name}():...` and parse as Python; nothing was"
+                " changed."
+            )
+        self._suite_source = updated
+        total = len(_test_function_names(self._suite_source))
+        return (
+            f"replace_test: replaced {name}; your suite has {total} test"
+            " functions. Call submit_suite to run them."
+        )
+
+    def _tool_edit(self, arguments: dict) -> str:
+        """Runs the ``edit`` tool: one exact find/replace in the suite source.
+
+        Args:
+            arguments: The JSON-decoded tool arguments (``find``, ``replace``).
+
+        Returns:
+            The result message for the model.
+        """
+        find = str(arguments.get("find") or "")
+        replace = str(arguments.get("replace") or "")
+        if not find:
+            return "edit: pass the exact `find` text to replace."
+        count = self._suite_source.count(find)
+        if count == 0:
+            return (
+                "edit: the `find` text is not in your suite (it must match"
+                " exactly, including indentation). read_suite shows the current"
+                " source."
+            )
+        if count > 1:
+            return (
+                f"edit: the `find` text occurs {count} times; add surrounding"
+                " lines so it matches exactly one place."
+            )
+        self._suite_source = self._suite_source.replace(find, replace, 1)
+        return "edit: replaced it. Call submit_suite to run the suite again."
+
+    def _tool_run_probe(self, arguments: dict) -> str:
+        """Runs the ``run_probe`` tool: a throwaway snippet in the SUT environment.
+
+        The snippet is executed in a subprocess that imports the same modules the
+        tests run against; its stdout and traceback are reported so the model can
+        check API behaviour before writing a test.
+
+        Args:
+            arguments: The JSON-decoded tool arguments (``code``).
+
+        Returns:
+            The snippet's stdout and error, or the launch failure.
+        """
+        raw = arguments.get("code")
+        code = self.model.extract_python_code_from_llm_output(raw if isinstance(raw, str) else "")
+        if not code.strip():
+            return "run_probe: pass Python code to execute."
+        try:
+            proc = subprocess.run(  # noqa: S603
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return "run_probe: the snippet ran for 30s without finishing (timeout)."
+        except OSError as error:
+            return f"run_probe: could not start the probe process: {error}"
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        parts = [f"probe exit={proc.returncode}"]
+        if out:
+            parts.append(f"stdout:\n{out[-4000:]}")
+        if err:
+            parts.append(f"stderr:\n{err[-4000:]}")
+        if not out and not err:
+            parts.append("(no output: print() what you want to see)")
         return "\n".join(parts)
 
     def _build_search(self, algorithm: config.Algorithm) -> AbstractMOSAAlgorithm:
@@ -506,22 +915,32 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         goals_after = len(self._archive.covered_goals)
         tests_after = len(self._archive.solutions)
         delta = goals_after - goals_before
+        # The search's tests exist only in the archive; render them back into the
+        # suite source so the model can read and edit them like its own tests.
+        self._suite_source = _render_archive_source(self._archive.solutions)
         return (
             f"{algorithm.value} ran {ran} of {generations} generations:"
             f" goals {goals_before}/{self._number_of_goals} -> {goals_after}"
             f"/{self._number_of_goals} ({delta:+d}), suite {tests_before} ->"
             f" {tests_after} tests. "
             + self._coverage_summary()
-            + " Look at what is still uncovered and write tests for it."
+            + " Your suite source now holds the search's improved tests:"
+            " read_suite shows them, replace_test edits them. Look at what is"
+            " still uncovered and write tests for it."
         )
 
-    def _finish_guard(self) -> str | None:
+    def _finish_guard(self, text: str | None = None) -> str | None:
         """Judges the model's attempt to end the session with a plain answer.
 
         A plain answer is the agent-loop way of finishing; it is only accepted
         when the goals are covered or nothing can be gained anymore, so a model
         that gives up early is sent back to work instead of ending the run with
-        a half-covered module.
+        a half-covered module. An answer that reads like an announcement of
+        work ("I'll now write...") is not treated as a finish attempt at all
+        but sent back to act, a bounded number of times.
+
+        Args:
+            text: The plain answer the model gave.
 
         Returns:
             None to end the session, or the message the model gets back
@@ -534,7 +953,27 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             # (measured with a weak model: 14 refusals in a row, then the
             # search timeout ended the run with the same empty suite anyway).
             return None
+        announcement = bool(_ANNOUNCEMENT_RE.search(text or ""))
+        if announcement and self._announce_refusals < _MAX_ANNOUNCEMENT_REFUSALS:
+            # "I'll now write the tests..." is not an attempt to end: the model
+            # announced work instead of doing it. Send it back without counting
+            # this as a finish attempt (measured: a 27b model that ended its
+            # session with "I'll start by writing tests..." and never submitted).
+            self._announce_refusals += 1
+            pending = len(_test_function_names(self._suite_source))
+            if pending and not self._submissions:
+                return (
+                    f"Your suite holds {pending} test functions that were never"
+                    " run. Call submit_suite now to run them, then keep"
+                    " improving it with replace_test."
+                )
+            return (
+                "Do not announce the next step, take it: write the tests with"
+                " replace_test(name, code) and run them with submit_suite"
+                " directly in this turn."
+            )
         self._guard_refusals += 1
+        self._announce_refusals = 0
         uncovered = len(self._archive.uncovered_goals)
         if uncovered == 0:
             return None
@@ -542,18 +981,27 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             return (
                 "You have not submitted any test yet, so the suite is empty and"
                 " nothing is covered. Start small: write one test for one"
-                " uncovered callable you already read and call submit_tests with"
-                " it, then continue from what it reported. If you cannot write"
-                " any, answer without a tool call once more to end the session."
+                " uncovered callable you already read with replace_test(name,"
+                " code), then run it with submit_suite and continue from what it"
+                " reported. If you cannot write any, answer without a tool call"
+                " once more to end the session."
             )
+        pending = len(_test_function_names(self._suite_source))
+        unrun = (
+            f" Your suite holds {pending} test functions; if you edited them,"
+            " submit_suite has not run the edits yet."
+            if pending
+            else ""
+        )
         return (
             f"Not everything is covered yet: {uncovered} of"
             f" {self._number_of_goals} goals are still uncovered."
             f" {self._coverage_summary()}"
-            " Look at what is still uncovered with get_coverage_overview or"
-            " get_function_coverage, write tests for it, and submit them. If you"
-            " truly cannot improve the coverage further, answer without a tool"
-            " call once more to end the session."
+            + unrun
+            + " Look at what is still uncovered with get_coverage_overview or"
+            " get_function_coverage, write tests for it with replace_test, run"
+            " them with submit_suite. If you truly cannot improve the coverage"
+            " further, answer without a tool call once more to end the session."
         )
 
     def _tool_budget_left(self, arguments: dict) -> str:

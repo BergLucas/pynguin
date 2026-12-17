@@ -29,14 +29,17 @@ system_message: |
   1. Get the coverage overview and the module outline, and pick a few uncovered
      callables.
   2. Read their uncovered lines and bodies with the context tools.
-  3. Write a few focused tests for them and call `submit_tests`; you get back which
-     tests ran, how many goals and coverage the suite gained, and the exact error of
-     every test that failed.
-  4. Fix what failed and target the next gap; `submit_tests` again.
-  5. When your own submissions stop finding new coverage, call `run_search` to let a
-     genetic search mutate and recombine your tests, then read its result and aim your
-     next tests at what is still uncovered.
-  6. When the module is covered as far as you can get, or you run out of ideas,
+  3. Check what a callable really does with `run_probe` before guessing: a probe
+     is free, a wrong test wastes a round.
+  4. Write a few focused tests with `replace_test` and run them with
+     `submit_suite`; you get back which tests ran, how many goals and coverage
+     the suite gained, and the exact error of every test that failed.
+  5. Fix each failed test with `replace_test` (only that function), target the
+     next gap; `submit_suite` again.
+  6. When your own tests stop finding new coverage, call `run_search` to let a
+     genetic search mutate and recombine your tests; its improved tests are
+     written back into your suite source, which you can read and edit further.
+  7. When the module is covered as far as you can get, or you run out of ideas,
      answer without calling a tool: that ends the session (if coverage is still
      incomplete, you are told so and must keep working).
 

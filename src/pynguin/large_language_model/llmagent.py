@@ -99,6 +99,15 @@ _MAX_REPEAT_REFUSALS = 3
 # tool 52 times, and one that re-submitted the same code 50 times).
 _MAX_IDENTICAL_RESULTS = 5
 
+# When the conversation grows past this many characters, the oldest tool results
+# are retired to one-line placeholders (their content only, so the assistant/
+# tool message pairing stays valid): a weak model drowns in old coverage dumps
+# and re-reads what it already read (measured).  Like the context compaction of
+# coding agents, the model can always fetch a retired result again with a tool.
+_COMPACT_AFTER_CHARS = 150_000
+# The newest messages compaction never touches.
+_COMPACT_KEEP_RECENT = 12
+
 
 @dataclasses.dataclass
 class _HarnessToolState:
@@ -132,7 +141,7 @@ class _HarnessToolState:
     seen_context_calls: set[str] = dataclasses.field(default_factory=set)
     """The (name, arguments) context calls already served since the last
     submission.  Serving one twice answers identically and only burns budget, so
-    repeats are refused; ``submit_tests`` and ``run_search`` clear the set
+    repeats are refused; ``submit_suite`` and ``run_search`` clear the set
     because they change what the coverage tools answer."""
 
     repeat_refusals: int = 0
@@ -195,7 +204,7 @@ class _HarnessToolState:
                     except Exception as e:
                         _logger.exception("Harness tool %s failed", name)
                         result = f"{name} failed: {e!r}. Try again with corrected arguments."
-                    if name in {"submit_tests", "run_search"}:
+                    if name in {"submit_suite", "run_search"}:
                         # The suite changed: coverage views are worth re-reading.
                         self.seen_context_calls.clear()
                 elif name in self.context_names and self.toolkit is not None:
@@ -250,8 +259,9 @@ class _HarnessToolState:
         Returns:
             True once ``_MAX_IDENTICAL_RESULTS`` calls in a row got the very
             same result, or ``_MAX_IDENTICAL_RESULTS`` calls in a row were the
-            previous call resent (e.g. the same code to ``submit_tests``, whose
-            answers differ only in the round counter). Such loops repeat
+            previous call resent (e.g. re-running ``submit_suite`` without an
+            edit, whose answers differ only in the round counter). Such loops
+            repeat
             forever; only an external stop breaks them.
         """
         return max(self.identical_results, self.identical_calls) >= _MAX_IDENTICAL_RESULTS
@@ -731,6 +741,32 @@ def _tool_message(call_id: str, content: str) -> dict:
     return {"role": "tool", "tool_call_id": call_id, "content": content}
 
 
+def _compact_older_tool_results(messages: list[dict]) -> None:
+    """Retires the old tool results of a conversation that grew too large.
+
+    Past ``_COMPACT_AFTER_CHARS``, the content of every tool result older than
+    the last ``_COMPACT_KEEP_RECENT`` messages becomes a one-line placeholder.
+    Only the content changes: the messages, their order, and the assistant/
+    tool pairing the API requires stay intact.  The model can fetch a retired
+    result again (re-read a range, re-run the suite), which a stuck loop is
+    prevented from doing by the repeat guards anyway.
+
+    Args:
+        messages: The conversation, modified in place.
+    """
+    if sum(len(message.get("content") or "") for message in messages) < _COMPACT_AFTER_CHARS:
+        return
+    keep_from = max(2, len(messages) - _COMPACT_KEEP_RECENT)
+    for message in messages[:keep_from]:
+        content = message.get("content") or ""
+        if message["role"] == "tool" and len(content) > 120:
+            message["content"] = (
+                f"[result of {len(content)} characters retired to keep the"
+                " conversation small: it is gone from your context, call the"
+                " tool again if you need it]"
+            )
+
+
 def serialize_tool_calls(message: object) -> list[dict]:
     """Converts the tool calls of an assistant message into chat-format dicts."""
     calls = getattr(message, "tool_calls", None) or []
@@ -913,20 +949,20 @@ class LLMAgent:  # noqa: PLR0904
         harness_schemas: list[dict],
         handlers: dict[str, Any],
         *,
-        finish_guard: Callable[[], str | None] | None = None,
+        finish_guard: Callable[[str | None], str | None] | None = None,
         max_turns: int,
     ) -> tuple[str | None, bool]:
         """Runs the persistent tool-calling conversation of the LLM harness.
 
-        The model drives the whole session through tool calls (``submit_tests``,
-        ``run_search``, see ``llmharnessalgorithm``) beside the context tools, and
-        ends it by answering without a tool call, like an agent that simply stops
-        calling tools.  Such a plain answer goes through ``finish_guard`` first:
-        it returns None to let the session end, or the message the model gets
-        back instead (e.g. that coverage is incomplete, so it should keep
-        working).  The conversation grows by one assistant turn and its tool
-        results per round, so the endpoint can reuse its KV cache across turns;
-        it also ends after ``max_turns``.
+        The model drives the whole session through tool calls (``submit_suite``,
+        the edit tools, ``run_search``, see ``llmharnessalgorithm``) beside the
+        context tools, and ends it by answering without a tool call, like an
+        agent that simply stops calling tools.  Such a plain answer goes through
+        ``finish_guard`` first: it returns None to let the session end, or the
+        message the model gets back instead (e.g. that coverage is incomplete,
+        so it should keep working).  The conversation grows by one assistant
+        turn and its tool results per round, so the endpoint can reuse its KV
+        cache across turns; it also ends after ``max_turns``.
 
         Each assistant turn is written to the LLM call trace as one record with
         purpose ``harness`` and the log of the tool calls it led to.
@@ -940,9 +976,10 @@ class LLMAgent:  # noqa: PLR0904
             harness_schemas: The OpenAI schemas of the harness tools.
             handlers: Maps a harness tool name to a callable that takes the
                 JSON-decoded arguments and returns the result string for the model.
-            finish_guard: Consulted when the model answers without a tool call.
-                None accepts the end of the session, a string is sent back to the
-                model instead and the conversation continues.
+            finish_guard: Consulted when the model answers without a tool call,
+                with that answer's text.  None accepts the end of the session, a
+                string is sent back to the model instead and the conversation
+                continues.
             max_turns: The maximum number of assistant turns.
 
         Returns:
@@ -979,6 +1016,7 @@ class LLMAgent:  # noqa: PLR0904
             usage = CallUsage()
             started = time.perf_counter()
             sent_at = len(messages)
+            _compact_older_tool_results(messages)
             message = self._send_harness_turn(turn_request, messages, usage)
             if message is None:
                 self._finish_harness_turn(record, None, usage, started)
@@ -988,15 +1026,15 @@ class LLMAgent:  # noqa: PLR0904
             record.response = message.content or ""
 
             if not calls:
-                if "```" in (message.content or "") and "submit_tests" in handlers:
-                    # A model that writes its tests into a plain answer instead of
-                    # calling submit_tests is taken at its word.
+                if "```" in (message.content or "") and "submit_suite" in handlers:
+                    # A model that writes its suite into a plain answer instead of
+                    # calling submit_suite is taken at its word.
                     calls = [
                         {
                             "id": "auto",
                             "type": "function",
                             "function": {
-                                "name": "submit_tests",
+                                "name": "submit_suite",
                                 "arguments": json.dumps({"code": message.content}),
                             },
                         }
@@ -1004,7 +1042,7 @@ class LLMAgent:  # noqa: PLR0904
                 else:
                     # A plain answer is the model trying to end the session; the
                     # guard either accepts that or sends it back to work.
-                    verdict = finish_guard() if finish_guard is not None else None
+                    verdict = finish_guard(message.content) if finish_guard is not None else None
                     messages.append({"role": "assistant", "content": message.content or ""})
                     self._finish_harness_turn(record, record.response, usage, started)
                     if verdict is None:

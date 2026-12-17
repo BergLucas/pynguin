@@ -64,6 +64,12 @@ COVERAGE_LIMIT = 15
 #: Definitions a single ``find_symbol`` call lists by default, and the most it
 #: lists with `limit`.
 MAX_SYMBOL_RESULTS = 20
+#: Characters a single tool result carries at most.  A longer answer is cut at a
+#: line boundary and the model is told how to fetch the rest, following the
+#: paginating tools of coding agents (OpenCode's Read truncates the same way).
+#: 24k characters is a small model's comfortable working set; no study module's
+#: outline, docstring batch or 400-line read exceeds it by much.
+MAX_RESULT_CHARS = 24000
 
 _MODULE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _SYMBOL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
@@ -73,6 +79,74 @@ NO_CONTEXT = (
     "No context available: this module was not imported by Pynguin, so it is not "
     "accessible to the context tools."
 )
+
+
+def _coerce_arguments(arguments: dict) -> dict:
+    r"""Repairs the argument shapes small models mistype into JSON.
+
+    A stringified JSON list for a list parameter (measured with qwen 2b:
+    ``symbols="[\"a\", \"b\"]"``) is parsed back; anything else passes through
+    untouched so the handler's own validation still applies.
+
+    Args:
+        arguments: The decoded arguments from the model.
+
+    Returns:
+        The arguments with list-shaped values restored to lists.
+    """
+    fixed = dict(arguments)
+    for key, value in fixed.items():
+        if isinstance(value, str) and value.strip().startswith("["):
+            with contextlib.suppress(ValueError):
+                parsed = ast.literal_eval(value)
+                if isinstance(parsed, list):
+                    fixed[key] = parsed
+    return fixed
+
+
+def _call_shape(name: str, handler: Callable[..., str]) -> str:
+    """The exact call shape of a tool, for the argument-error answer.
+
+    Args:
+        name: The tool name.
+        handler: The bound method the call failed on.
+
+    Returns:
+        ``name(param=type, ...)`` from the handler's signature.
+    """
+    parts: list[str] = []
+    for parameter in inspect.signature(handler).parameters.values():
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            continue
+        kind = "list" if parameter.annotation in {list[str], "list[str]"} else "value"
+        parts.append(f"{parameter.name}=<{kind}>")
+    return f"{name}({', '.join(parts)})"
+
+
+def _truncate_result(name: str, result: str) -> str:
+    """Caps one tool result at :data:`MAX_RESULT_CHARS` with a continuation.
+
+    Args:
+        name: The tool name, to point at the right continuation (paginating
+            tools continue with ``offset``, the others with a narrower query).
+        result: The full tool result.
+
+    Returns:
+        The result, or its head up to a line boundary plus the instruction to
+        fetch the rest.
+    """
+    if len(result) <= MAX_RESULT_CHARS:
+        return result
+    head = result[:MAX_RESULT_CHARS]
+    cut = head.rfind("\n")
+    if cut > 0:
+        head = head[:cut]
+    shown = head.count("\n") + 1
+    if name in {"read_module", "get_coverage_overview", "find_symbol"}:
+        how = "call this tool again with offset set past the last line you saw"
+    else:
+        how = "call this tool again for a smaller part (e.g. fewer symbols)"
+    return head + f"\n[output truncated after {shown} lines: {how} to continue]"
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -822,6 +896,9 @@ class ModuleContextTools:
 
         Returns:
             The tool result; errors are described to the model instead of raised.
+            Results over :data:`MAX_RESULT_CHARS` are cut at a line boundary with
+            a pointer to continue reading, so no single answer can flood the
+            conversation.
         """
         self._calls += 1
         handlers: dict[str, Callable[..., str]] = {
@@ -839,7 +916,13 @@ class ModuleContextTools:
         if not isinstance(arguments, dict):
             return "error: tool arguments must be a JSON object"
         try:
-            return handler(**arguments)
+            result = handler(**_coerce_arguments(arguments))
+        except TypeError as error:
+            # A small model mis-shaped the arguments (e.g. a JSON list sent as a
+            # string): answer with the exact call shape instead of a bare error
+            # the model would only repeat.
+            return f"error: {error}. Correct call shape: {_call_shape(name, handler)}"
         except Exception as error:  # noqa: BLE001
             # The model sees the error and can correct its arguments.
             return f"error: {error}"
+        return _truncate_result(name, result)

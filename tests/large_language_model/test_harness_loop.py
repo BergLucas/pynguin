@@ -105,7 +105,7 @@ def toolkit():
 @pytest.fixture
 def handlers():
     return {
-        "submit_tests": MagicMock(return_value="1 test runs, goals 1/3."),
+        "submit_suite": MagicMock(return_value="1 test runs, goals 1/3."),
     }
 
 
@@ -124,14 +124,14 @@ def _run(agent, toolkit, handlers, *, schemas=None, finish_guard=None, max_turns
 def test_conversation_serves_harness_and_context_tools(agent, toolkit, handlers):
     agent.script[:] = [
         _assistant(tool_calls=[("read_module", {"offset": 1})]),
-        _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
+        _assistant(tool_calls=[("submit_suite", {"code": "def test_f(): pass"})]),
         _assistant(content="Done, everything is covered."),
     ]
     _content, finished = _run(agent, toolkit, handlers)
 
     assert finished
     toolkit.call.assert_called_once_with("read_module", {"offset": 1})
-    handlers["submit_tests"].assert_called_once_with({"code": "def test_f(): pass"})
+    handlers["submit_suite"].assert_called_once_with({"code": "def test_f(): pass"})
     # The conversation is persistent: every later turn carries all earlier messages.
     roles = [message["role"] for message in agent.turns[-1]]
     assert roles == [
@@ -152,7 +152,7 @@ def test_plain_answer_with_code_is_submitted(agent, toolkit, handlers):
     _content, finished = _run(agent, toolkit, handlers)
 
     assert finished
-    handlers["submit_tests"].assert_called_once_with({"code": "```python\ndef test_f(): pass\n```"})
+    handlers["submit_suite"].assert_called_once_with({"code": "```python\ndef test_f(): pass\n```"})
 
 
 def test_plain_answer_ends_the_session_when_the_guard_accepts(agent, toolkit, handlers):
@@ -162,7 +162,7 @@ def test_plain_answer_ends_the_session_when_the_guard_accepts(agent, toolkit, ha
 
     assert finished
     assert content == "All goals are covered, I am done."
-    guard.assert_called_once()
+    guard.assert_called_once_with("All goals are covered, I am done.")
     assert len(agent.turns) == 1
 
 
@@ -172,14 +172,14 @@ def test_guard_refusal_sends_the_model_back_to_work(agent, toolkit, handlers):
     verdicts = ["Not everything is covered yet: 2 of 3 goals are uncovered.", None]
     agent.script[:] = [
         _assistant(content="I think I am done."),
-        _assistant(tool_calls=[("submit_tests", {"code": "def test_g(): pass"})]),
+        _assistant(tool_calls=[("submit_suite", {"code": "def test_g(): pass"})]),
         _assistant(content="Now everything is covered."),
     ]
-    content, finished = _run(agent, toolkit, handlers, finish_guard=lambda: verdicts.pop(0))
+    content, finished = _run(agent, toolkit, handlers, finish_guard=lambda _text: verdicts.pop(0))
 
     assert finished
     assert content == "Now everything is covered."
-    handlers["submit_tests"].assert_called_once()
+    handlers["submit_suite"].assert_called_once()
     refusal = agent.turns[1][-1]
     assert refusal["role"] == "user"
     assert "Not everything is covered" in refusal["content"]
@@ -191,7 +191,7 @@ def test_plain_answer_without_guard_ends_immediately(agent, toolkit, handlers):
 
     assert finished
     assert content == "I will write the tests now."
-    handlers["submit_tests"].assert_not_called()
+    handlers["submit_suite"].assert_not_called()
 
 
 def test_plain_answer_stops_even_with_more_turns_budget(agent, toolkit, handlers):
@@ -203,7 +203,7 @@ def test_plain_answer_stops_even_with_more_turns_budget(agent, toolkit, handlers
 
 
 def test_turn_bound(agent, toolkit, handlers):
-    agent.script[:] = [_assistant(tool_calls=[("submit_tests", {"code": "x"})])] * 3
+    agent.script[:] = [_assistant(tool_calls=[("submit_suite", {"code": "x"})])] * 3
     _content, finished = _run(agent, toolkit, handlers, max_turns=3)
 
     assert not finished
@@ -216,7 +216,7 @@ def test_failed_turn_ends_conversation(agent, toolkit, handlers):
 
     assert not finished
     assert content is None
-    handlers["submit_tests"].assert_not_called()
+    handlers["submit_suite"].assert_not_called()
 
 
 def test_identical_results_end_a_stuck_conversation(agent, toolkit, handlers):
@@ -237,15 +237,15 @@ def test_resent_identical_calls_end_a_stuck_conversation(agent, toolkit, handler
     # A model re-submitting the same code loops even though the answers differ
     # (the round counter moves): the identical *calls* are what ends it.
     rounds = iter(range(1, 100))
-    handlers["submit_tests"].side_effect = lambda _args: f"After {next(rounds)} rounds, 3/47."
+    handlers["submit_suite"].side_effect = lambda _args: f"After {next(rounds)} rounds, 3/47."
     agent.script[:] = [
-        _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})])
+        _assistant(tool_calls=[("submit_suite", {"code": "def test_f(): pass"})])
     ] * 10
     _content, finished = _run(agent, toolkit, handlers, max_turns=10)
 
     assert not finished
     assert len(agent.turns) == llmagent._MAX_IDENTICAL_RESULTS
-    assert handlers["submit_tests"].call_count == llmagent._MAX_IDENTICAL_RESULTS
+    assert handlers["submit_suite"].call_count == llmagent._MAX_IDENTICAL_RESULTS
 
 
 def test_varied_results_never_trigger_the_breaker(agent, toolkit, handlers):
@@ -261,6 +261,26 @@ def test_varied_results_never_trigger_the_breaker(agent, toolkit, handlers):
     assert toolkit.call.call_count == 8
 
 
+def test_compaction_retires_old_tool_results(agent, toolkit, handlers, monkeypatch):
+    # Past the size bound, old tool results shrink to placeholders while the
+    # newest messages and all pairing survive; the conversation keeps working.
+    toolkit.call.return_value = "x" * 40000
+    monkeypatch.setattr(llmagent, "_COMPACT_AFTER_CHARS", 60000)
+    monkeypatch.setattr(llmagent, "_COMPACT_KEEP_RECENT", 4)
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 401, 801)
+    ] + [_assistant(content="done")]
+    _content, finished = _run(agent, toolkit, handlers, max_turns=10)
+
+    assert finished
+    last = agent.turns[-1]
+    retired = [m for m in last if m["role"] == "tool" and "retired" in m["content"]]
+    assert retired, [m["role"] + m["content"][:40] for m in last]
+    # The newest tool result survived with its content.
+    assert last[-1]["role"] == "tool"
+    assert len(last[-1]["content"]) > 1000
+
+
 def test_turn_records_show_only_the_new_input(agent, toolkit, handlers, monkeypatch):
     # The opening record carries the prompt; every later record carries only what
     # the model received since its previous answer (the tool results, or the
@@ -273,7 +293,7 @@ def test_turn_records_show_only_the_new_input(agent, toolkit, handlers, monkeypa
         _assistant(content="I am done."),
         _assistant(content="OK, now I am done."),
     ]
-    _content, finished = _run(agent, toolkit, handlers, finish_guard=lambda: verdicts.pop(0))
+    _content, finished = _run(agent, toolkit, handlers, finish_guard=lambda _text: verdicts.pop(0))
 
     assert finished
     assert len(records) == 3
@@ -311,12 +331,12 @@ def test_tool_call_log_points_at_the_result(toolkit, handlers):
 
 def test_repeated_context_call_refused_until_suite_changes(agent, toolkit, handlers):
     # The same (tool, arguments) twice answers identically: the repeat is refused
-    # with a pointer back to the conversation. submit_tests changes what the
+    # with a pointer back to the conversation. submit_suite changes what the
     # coverage tools answer, so it re-opens the call.
     agent.script[:] = [
         _assistant(tool_calls=[("read_module", {})]),
         _assistant(tool_calls=[("read_module", {})]),
-        _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
+        _assistant(tool_calls=[("submit_suite", {"code": "def test_f(): pass"})]),
         _assistant(tool_calls=[("read_module", {})]),
         _assistant(content="done"),
     ]
@@ -390,25 +410,25 @@ def test_context_tool_budget_withdraws_context_tools_only(agent, toolkit, handle
     agent.script[:] = [
         _assistant(tool_calls=[("read_module", {})]),
         _assistant(tool_calls=[("read_module", {})]),
-        _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
+        _assistant(tool_calls=[("submit_suite", {"code": "def test_f(): pass"})]),
         _assistant(content="done"),
     ]
-    schemas = [{"type": "function", "function": {"name": "submit_tests"}}]
+    schemas = [{"type": "function", "function": {"name": "submit_suite"}}]
     _content, finished = _run(agent, toolkit, handlers, schemas=schemas)
 
     assert finished
     toolkit.call.assert_called_once()
-    # The second read was refused, but submit_tests (a harness tool) still worked.
+    # The second read was refused, but submit_suite (a harness tool) still worked.
     assert "exhausted" in agent.turns[2][-1]["content"]
     # The third turn was offered the harness tools only.
     third_tools = [schema["function"]["name"] for schema in agent.requests[2].tools]
-    assert third_tools == ["submit_tests"]
+    assert third_tools == ["submit_suite"]
 
 
 def test_handler_exception_becomes_tool_result(agent, toolkit, handlers):
-    handlers["submit_tests"].side_effect = RuntimeError("kaboom")
+    handlers["submit_suite"].side_effect = RuntimeError("kaboom")
     agent.script[:] = [
-        _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
+        _assistant(tool_calls=[("submit_suite", {"code": "def test_f(): pass"})]),
         _assistant(content="done"),
     ]
     _content, finished = _run(agent, toolkit, handlers)

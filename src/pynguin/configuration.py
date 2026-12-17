@@ -1390,7 +1390,7 @@ class LLMConfiguration:
     :mod:`pynguin.large_language_model.tools`).  ``None`` (default) does not cap
     the calls: the model decides, bounded by ``harness_max_turns``.  A number
     withdraws the context tools from the conversation once the budget is spent;
-    the harness tools ``submit_tests``, ``run_search`` and ``budget_left`` stay
+    the harness tools ``submit_suite``, ``run_search`` and ``budget_left`` stay
     available either way."""
 
     harness_search: Algorithm | None = None

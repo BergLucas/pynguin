@@ -43,12 +43,16 @@ def _request():
 
 
 def _prompt():
-    return HarnessPrompt(
+    prompt = HarnessPrompt(
         module_name="m",
         module_path="m.py",
         tool_instructions="",
         search_instructions="",
     )
+    # One turn's output is capped: a runaway generation must cost one turn,
+    # not the session (a request_timeout of 600s otherwise burns the budget).
+    assert prompt.render_request().max_tokens == 4096
+    return prompt
 
 
 @pytest.fixture

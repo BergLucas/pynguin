@@ -75,3 +75,8 @@ user_message_template: |
   - {{ visibility_instructions }}
   {% endif -%}
   - Its source code is not given: read it through the context tools.
+
+# Cap one turn's output: a small model that starts generating without stopping
+# (measured: 47k tokens in one turn, 600s, killed only by the request timeout)
+# must cost one turn, not the session. 4096 tokens is a generous test suite.
+max_tokens: 4096

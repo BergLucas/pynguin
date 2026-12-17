@@ -209,6 +209,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         handlers: dict[str, Any] = {
             "submit_tests": self._tool_submit_tests,
             "time_left": self._tool_time_left,
+            "generation_speed": self._tool_generation_speed,
             "finish": self._tool_finish,
         }
         schemas = self._harness_tool_schemas()
@@ -285,6 +286,15 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 [],
             ),
             _harness_tool(
+                "generation_speed",
+                "Report your generation speed: the output tokens per second this"
+                " endpoint has produced for you on average so far. Size what you"
+                " can still write by it: a test function costs roughly 50-100"
+                " output tokens to generate.",
+                {},
+                [],
+            ),
+            _harness_tool(
                 "finish",
                 "End the session: the tests submitted so far form the final suite."
                 " Only call this when you cannot improve coverage any further.",
@@ -355,6 +365,9 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             "- `time_left()` reports the wall-clock seconds left in this session: the"
             " budget runs out at a fixed deadline and everything you have not"
             " submitted by then is lost, so check it before anything long.",
+            "- `generation_speed()` reports the output tokens/s this endpoint has"
+            " produced for you so far (~50-100 tokens per test function): use it to"
+            " decide how much more you can still write in the time left.",
             "- `finish()` ends the session when you are done; every test you"
             " submitted is part of the final suite regardless.",
         ])
@@ -544,6 +557,24 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         if left <= 0:
             return "time_left: the budget is used up; submit anything left and finish."
         return f"time_left: {left:.0f} of the budget's seconds are left."
+
+    def _tool_generation_speed(self, arguments: dict) -> str:
+        """Runs the ``generation_speed`` tool.
+
+        The rate is the session average: output tokens over LLM call time so far,
+        which is what the model should size its remaining work by.
+
+        Args:
+            arguments: The JSON-decoded tool arguments (unused).
+
+        Returns:
+            The average output-token rate, or that no call completed yet.
+        """
+        tokens = self.model.llm_output_tokens
+        seconds = self.model.llm_calls_timer / 1e9
+        if tokens <= 0 or seconds <= 0:
+            return "generation_speed: no completed LLM call to measure yet."
+        return f"generation_speed: {tokens / seconds:.0f} output tokens/s on average so far."
 
     def _session_info(self) -> str:
         """The wall-clock situation the model starts from, for the first prompt.

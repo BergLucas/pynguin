@@ -58,6 +58,9 @@ def algorithm():
     algorithm.model = MagicMock()
     algorithm.model.llm_test_case_handler.repair_chromosomes.return_value = None
     algorithm.model.extract_python_code_from_llm_output.side_effect = lambda text: text or ""
+    # Concrete usage for the speed tool (llm_calls_timer is in nanoseconds).
+    algorithm.model.llm_output_tokens = 0
+    algorithm.model.llm_calls_timer = 0
     algorithm._llm_query_strategy = MagicMock()
     algorithm._logger = MagicMock()
     algorithm._archive = _Archive()
@@ -100,13 +103,13 @@ def test_search_tool_offered_only_with_config(algorithm):
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" not in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "time_left", "finish"]
+    assert names == ["submit_tests", "time_left", "generation_speed", "finish"]
 
     config.configuration.large_language_model.harness_search = config.Algorithm.MOSA
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "run_search", "time_left", "finish"]
+    assert names == ["submit_tests", "run_search", "time_left", "generation_speed", "finish"]
 
 
 def _run_conversation_probe(algorithm) -> dict:
@@ -266,6 +269,13 @@ def test_time_left_reports_the_budget(algorithm):
     assert "119" in algorithm._tool_time_left({}) or "120" in algorithm._tool_time_left({})
     algorithm._deadline = time.monotonic() - 1
     assert "used up" in algorithm._tool_time_left({})
+
+
+def test_generation_speed_reports_the_rate(algorithm):
+    assert "no completed LLM call" in algorithm._tool_generation_speed({})
+    algorithm.model.llm_output_tokens = 900
+    algorithm.model.llm_calls_timer = int(180e9)  # 180 seconds
+    assert "5 output tokens/s" in algorithm._tool_generation_speed({})
 
 
 def test_session_info_states_start_and_budget(algorithm):

@@ -13,10 +13,11 @@ from pynguin.large_language_model.request import RenderedRequest
 class HarnessPrompt(Prompt):
     """Prompt that opens the ``LLM_HARNESS`` conversation.
 
-    It carries the module overview (outline, API, coverage page) and describes the
-    harness tools the model drives the session with: the context tools plus
-    ``submit_tests``, ``finish`` and, when ``large_language_model.harness_search`` is
-    set, ``run_search``.  Unlike the other prompts, this one is not a single query:
+    It describes the harness tools the model drives the session with: the context
+    tools plus ``submit_tests``, ``time_left``, ``generation_speed``, ``finish``
+    and, when ``large_language_model.harness_search`` is set, ``run_search``.  The
+    model starts with no view on the module under test and fetches one with the
+    tools.  Unlike the other prompts, this one is not a single query:
     the agent keeps the conversation alive and appends the tool results to it (see
     :meth:`LLMAgent.run_harness`).
     """
@@ -29,7 +30,6 @@ class HarnessPrompt(Prompt):
         module_path: str,
         tool_instructions: str,
         search_instructions: str,
-        module_context: str,
         *,
         session_info: str = "",
         visibility_instructions: str = "",
@@ -44,8 +44,6 @@ class HarnessPrompt(Prompt):
                 ``llmagent.get_context_tool_instructions``).
             search_instructions: Prose describing the harness tools (``submit_tests``,
                 ``run_search``, ``finish``).
-            module_context: The seeded overview of the module under test (see
-                ``llmagent.seed_module_context``).
             session_info: Prose stating when the session started and how long its
                 budget is (the wall-clock context the model plans against).
             visibility_instructions: Optional prose describing which members of
@@ -55,7 +53,6 @@ class HarnessPrompt(Prompt):
         self.module_path = module_path
         self.tool_instructions = tool_instructions
         self.search_instructions = search_instructions
-        self.module_context = module_context
         self.session_info = session_info
         self.visibility_instructions = visibility_instructions
         super().__init__()
@@ -66,7 +63,6 @@ class HarnessPrompt(Prompt):
             "module_path",
             "tool_instructions",
             "search_instructions",
-            "module_context",
             "session_info",
             "visibility_instructions",
         ]
@@ -82,7 +78,6 @@ class HarnessPrompt(Prompt):
             module_path=self.module_path,
             tool_instructions=self.tool_instructions,
             search_instructions=self.search_instructions,
-            module_context=self.module_context,
             session_info=self.session_info,
             visibility_instructions=self.visibility_instructions,
         )

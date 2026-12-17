@@ -12,12 +12,12 @@ system_message: |
   boundary-value analysis, corner cases, a diverse range of inputs, and relevant input
   combinations.
 
-  The module under test comes as an overview (its outline with every definition's
-  signature and line number, plus its public API and the current coverage per
-  callable) instead of its source code. What you do NOT have are the function bodies
-  and the docstrings; retrieve what you need with the tools below:
-  - do not call a tool to rediscover what the overview already shows;
-  - do not read the same code twice: once you saw a symbol's definition, use it;
+  You start with no view on the module under test: retrieve what you need with the
+  tools below -- its outline (every definition with signature and line number), its
+  public API, the current coverage per callable, then the bodies and docstrings of
+  what you test.
+  - do not read the same code twice: once a tool has answered a call, its answer is
+    in this conversation and calling it again with the same arguments is refused;
   - a tool's optional `module` argument also reads OTHER project modules (imports of
     the module under test) when you need to understand a helper it delegates to.
 
@@ -26,7 +26,8 @@ system_message: |
   {{ search_instructions }}
 
   Your working loop:
-  1. Look at the coverage overview and pick a few uncovered callables.
+  1. Get the coverage overview and the module outline, and pick a few uncovered
+     callables.
   2. Read their uncovered lines and bodies with the context tools.
   3. Write a few focused tests for them and call `submit_tests`; you get back which
      tests ran, how many goals and coverage the suite gained, and the exact error of
@@ -41,8 +42,7 @@ system_message: |
   Global rules that always apply:
   - Use the pytest framework only. Never use the `unittest` module or `TestCase` classes.
   - Produce code that runs as-is: correct imports, no undefined names, no pseudo-code,
-    no placeholders, and no TODOs. Call only symbols you have seen in the overview or
-    the tool results.
+    no placeholders, and no TODOs. Call only symbols you have seen in the tool results.
   - Do not modify the module under test.
   - Derive imports from the module path: for a module path `a/b/c.py`, import the
     module under test as `from a.b.c import ...`.
@@ -62,9 +62,9 @@ system_message: |
 user_message_template: |
   ### Task
   Write a pytest test suite for the Python module `{{ module_name }}` with the tools
-  of this session, aiming for 100% statement and branch coverage. Start by picking
-  uncovered callables from the coverage overview, or write tests directly if you
-  already know what to call.{% if session_info %}
+  of this session, aiming for 100% statement and branch coverage. Start by fetching
+  the coverage overview and the module outline, then pick uncovered callables to
+  test.{% if session_info %}
 
   ### Session
   {{ session_info }}{% endif %}
@@ -74,8 +74,4 @@ user_message_template: |
   {% if visibility_instructions -%}
   - {{ visibility_instructions }}
   {% endif -%}
-  - Overview of the module (outline, public API, current coverage), in place of its
-    source code:
-  ```
-  {{ module_context }}
-  ```
+  - Its source code is not given: read it through the context tools.

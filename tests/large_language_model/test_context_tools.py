@@ -308,13 +308,17 @@ def test_coverage_overview_lists_least_covered_first(toolkit, coverage_snapshot)
     assert "0/2 statements" in out
 
 
-def test_coverage_overview_pages_with_skip(toolkit, coverage_snapshot):  # noqa: ARG001
-    # The fake module has 2 callables, so its page is complete...
+def test_coverage_overview_pages_with_offset(toolkit, coverage_snapshot):  # noqa: ARG001
+    # The fake module has 2 callables, so its listing is complete...
     first = toolkit.get_coverage_overview()
     assert "Callables 1-2 of 2" in first
     assert "end of the list" in first
     # ...and paging past it says so instead of inventing entries.
-    assert "no callable beyond position" in toolkit.get_coverage_overview(skip=5)
+    assert "no callable beyond position" in toolkit.get_coverage_overview(offset=5)
+    # A limit shortens the listing and points at the rest.
+    one = toolkit.get_coverage_overview(limit=1)
+    assert "Callables 1-1 of 2" in one
+    assert "offset=1" in one
 
 
 def test_find_symbol_locates_callable(toolkit, coverage_snapshot):  # noqa: ARG001

@@ -58,12 +58,11 @@ MAX_LINES = 400
 MAX_LINE_LEN = 400
 #: Maximum number of symbols a single ``get_docstrings`` call resolves.
 MAX_DOCSTRING_SYMBOLS = 24
-#: Callables a single ``get_coverage_overview`` page lists; the model pages
-#: through the rest with ``skip``. The same page seeds the prompt, so every
-#: page character is re-sent on every tool turn -- with the 64k-token served
-#: context, 15 entries cost far less than an extra paging round-trip.
-COVERAGE_PAGE = 15
-#: Maximum number of definitions a single ``find_symbol`` call lists.
+#: Callables a single ``get_coverage_overview`` call lists by default, and the
+#: most it lists with `limit`.
+COVERAGE_LIMIT = 15
+#: Definitions a single ``find_symbol`` call lists by default, and the most it
+#: lists with `limit`.
 MAX_SYMBOL_RESULTS = 20
 
 _MODULE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
@@ -146,19 +145,24 @@ _TOOL_SCHEMA_ENTRIES: list[dict | list[dict]] = [
         _tool(
             "get_coverage_overview",
             "Show the coverage the current test suite reached: the module totals and "
-            "a page of callables (function, method or constructor) with their "
-            "statement coverage and start-to-end line range, least covered first "
-            f"({COVERAGE_PAGE} per page; pass skip={COVERAGE_PAGE} for the next "
-            "page). Use it to pick which "
+            "the callables (function, method or constructor) with their statement "
+            "coverage and start-to-end line range, least covered first. `offset` is "
+            f"the position to start listing from and `limit` how many to list "
+            f"(default and maximum {COVERAGE_LIMIT}). Use it to pick which "
             "callable increases coverage the most; drill into it with "
             "get_function_coverage.",
             {
-                "skip": {
+                "offset": {
                     "type": "integer",
-                    "description": f"Skip this many (already seen) callables; 0 is the "
-                    f"least covered page. Page with {COVERAGE_PAGE}, "
-                    f"{2 * COVERAGE_PAGE}, ...",
-                }
+                    "description": (
+                        "The position to start listing from (0-based); 0 lists the "
+                        "least covered callables first."
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": f"How many callables to list, at most {COVERAGE_LIMIT}.",
+                },
             },
             [],
         ),
@@ -185,10 +189,17 @@ _TOOL_SCHEMA_ENTRIES: list[dict | list[dict]] = [
             "find_symbol",
             "Look up a callable by (short or dotted) name across the module under "
             "test and the imported project modules: returns every match with its "
-            "full dotted name, defining module and start-to-end source lines. Use "
+            "full dotted name, defining module and start-to-end source lines "
+            f"(at most {MAX_SYMBOL_RESULTS}, fewer with `limit`). Use "
             "it when a name is ambiguous or you need another module's definition; "
             "then pass the answer's module and symbol to the other tools.",
-            {"name": {"type": "string", "description": "Callable name or short name."}},
+            {
+                "name": {"type": "string", "description": "Callable name or short name."},
+                "limit": {
+                    "type": "integer",
+                    "description": f"How many matches to list, at most {MAX_SYMBOL_RESULTS}.",
+                },
+            },
             ["name"],
         ),
     ],
@@ -572,20 +583,23 @@ class ModuleContextTools:
         report = latest_coverage_report()
         if report is None:
             return (
-                "No test has run yet, so there is no coverage to report; write your "
-                "tests from the module overview."
+                "No test has run yet, so there is no coverage to report; get the "
+                "module outline and write your tests from it."
             )
         return report
 
-    def get_coverage_overview(self, skip: int = 0) -> str:
-        """Shows per-callable coverage, least covered callables first, one page.
+    def get_coverage_overview(self, offset: int = 0, limit: int | None = None) -> str:
+        """Shows per-callable coverage, least covered callables first, one slice.
 
         Args:
-            skip: How many (already seen) callables to skip; 0 is the least
-                covered page.
+            offset: How many (already seen) callables to skip; 0 starts at the
+                least covered one.
+            limit: How many callables to list; omit it for the default, and
+                either way capped at :data:`COVERAGE_LIMIT`.
 
         Returns:
-            The module totals plus ``COVERAGE_PAGE`` callables, or a notice.
+            The module totals plus at most ``COVERAGE_LIMIT`` callables, or a
+            notice.
         """
         report = self._coverage_report_or_message(None)
         if isinstance(report, str):
@@ -612,22 +626,23 @@ class ModuleContextTools:
             return header + "\n# the module defines no inspectable callables"
         entries.sort(key=operator.itemgetter(0, 1))
         try:
-            offset = max(0, int(skip))
+            start = max(0, int(offset))
+            count = COVERAGE_LIMIT if limit is None else min(COVERAGE_LIMIT, max(1, int(limit)))
         except (TypeError, ValueError):
-            offset = 0
-        page = [text for _, text in entries[offset : offset + COVERAGE_PAGE]]
+            start, count = 0, COVERAGE_LIMIT
+        page = [text for _, text in entries[start : start + count]]
         if not page:
-            return header + f"\n# no callable beyond position {offset} ({len(entries)} in total)"
-        rest = len(entries) - offset - len(page)
+            return header + f"\n# no callable beyond position {start} ({len(entries)} in total)"
+        rest = len(entries) - start - len(page)
         if rest:
             footer = (
                 f"\n# {rest} more callables, all better covered: "
-                f"call again with skip={offset + COVERAGE_PAGE}"
+                f"call again with offset={start + count}"
             )
         else:
             footer = "\n# end of the list"
         return (
-            header + f"\nCallables {offset + 1}-{offset + len(page)} of {len(entries)}, "
+            header + f"\nCallables {start + 1}-{start + len(page)} of {len(entries)}, "
             "least covered first (drill into one with "
             "get_function_coverage(symbol=...)):\n" + "\n".join(page) + footer
         )
@@ -719,7 +734,7 @@ class ModuleContextTools:
             out.append(f"{number:4d} |{mark}{lines[number - 1][:MAX_LINE_LEN]}{extra}")
         return out
 
-    def find_symbol(self, name: str) -> str:
+    def find_symbol(self, name: str, limit: int | None = None) -> str:
         """Lists every callable named ``name`` among the accessible project modules.
 
         Searches the module under test and the already-imported project modules
@@ -728,12 +743,20 @@ class ModuleContextTools:
 
         Args:
             name: The callable's (possibly dotted) name.
+            limit: How many matches to list; omit it for the default, and either
+                way capped at :data:`MAX_SYMBOL_RESULTS`.
 
         Returns:
             One line per match: full dotted name, module, line range; or a notice.
         """
         if not isinstance(name, str) or not _SYMBOL_RE.fullmatch(name):
             return "find_symbol: invalid name"
+        try:
+            cap = (
+                MAX_SYMBOL_RESULTS if limit is None else min(MAX_SYMBOL_RESULTS, max(1, int(limit)))
+            )
+        except (TypeError, ValueError):
+            cap = MAX_SYMBOL_RESULTS
         import types  # noqa: PLC0415
 
         short = name.rpartition(".")[2] or name
@@ -755,7 +778,7 @@ class ModuleContextTools:
             for dotted, start, end in definitions or []:
                 if dotted in {name, short} or dotted.rpartition(".")[2] == short:
                     out.append(f"- {module.__name__}.{dotted} (lines {start}-{end})")
-                    if len(out) >= MAX_SYMBOL_RESULTS:
+                    if len(out) >= cap:
                         return "\n".join(out) + "\n- ... (more matches suppressed)"
         if not out:
             return f"find_symbol: no callable named {name!r} in the accessible modules"

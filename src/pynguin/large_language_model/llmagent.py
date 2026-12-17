@@ -50,7 +50,7 @@ from pynguin.large_language_model.prompts.uncoveredtargetsprompt import (
     UncoveredTargetsPrompt,
 )
 from pynguin.large_language_model.tools import (
-    COVERAGE_PAGE,
+    COVERAGE_LIMIT,
     MAX_LINES,
     ModuleContextTools,
 )
@@ -590,9 +590,9 @@ def context_tools_enabled() -> bool:
 def get_context_tool_instructions() -> str:
     """Describes the context tools in prose for the harness prompt.
 
-    The prompt already carries the module's outline and API, so the instructions
-    present the tools as the way to go deeper (bodies, docstrings) or wider (other
-    project modules).
+    The model starts with no view on the module under test, so the instructions
+    present the tools as the way to get one (outline, API, coverage) and to go
+    deeper (bodies, docstrings) or wider (other project modules).
 
     Returns:
         The instructions, or an empty string when the tools cannot serve the
@@ -602,10 +602,8 @@ def get_context_tool_instructions() -> str:
         return ""
     lines = [
         "- `get_coverage_overview()` shows what the tests so far cover: the "
-        f"module totals and the {COVERAGE_PAGE} LEAST covered callables with "
-        f"their line ranges; pass `skip={COVERAGE_PAGE}` for the next page. "
-        "The first page is already in this conversation -- page on only if "
-        "you run out of work.",
+        f"module totals and the {COVERAGE_LIMIT} LEAST covered callables with "
+        "their line ranges; page with `offset` when you run out of work.",
         "- `get_function_coverage(symbol='name')` shows that callable's lines "
         "marked NOT covered, with branch outcomes; read nothing else of it "
         "and write for exactly those lines.",
@@ -619,10 +617,9 @@ def get_context_tool_instructions() -> str:
         "several small ones. Use it for bodies you cannot infer.",
         "- `get_docstrings(symbols=[...])` returns the docstrings of named "
         "symbols; use it to learn intended behaviour and exceptions.",
-        "- `get_module_outline(module=...)` outlines ANOTHER already imported "
-        "project module, e.g. a dependency of the module under test; pass its "
-        "dotted name (the overview of the module under test is already in this "
-        "conversation, do not fetch it again).",
+        "- `get_module_outline(module=...)` outlines an already imported project "
+        "module: call it without the module argument for the module under test, "
+        "or pass the dotted name of one of its dependencies.",
         "- `get_api_signatures(module=...)` shows how to call another project "
         "module's public classes and functions.",
     ]
@@ -630,26 +627,6 @@ def get_context_tool_instructions() -> str:
         "Context tools (they read the module under test; those noted also take "
         "the dotted name of another already imported project module):\n" + "\n".join(lines)
     )
-
-
-def seed_module_context() -> str:
-    """Builds the overview of the module under test that the prompt starts from.
-
-    It reuses the context tools on the module under test: the outline (every
-    definition with signature and line number) and the public API, both served
-    from memory.  It also carries the current coverage per callable (least
-    covered first), so the model starts on the biggest gap instead of spending
-    tool calls to find it.
-
-    Returns:
-        The overview.
-    """
-    toolkit = ModuleContextTools.for_module_under_test()
-    parts = [part for part in (toolkit.get_module_outline(), toolkit.get_api_signatures()) if part]
-    coverage = toolkit.get_coverage_overview()
-    if not coverage.startswith(("No test", "get_coverage_overview:")):
-        parts.append(coverage)
-    return "\n\n".join(parts)
 
 
 def _tool_message(call_id: str, content: str) -> dict:

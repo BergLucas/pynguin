@@ -48,7 +48,6 @@ def _prompt():
         module_path="m.py",
         tool_instructions="",
         search_instructions="",
-        module_context="overview",
     )
 
 

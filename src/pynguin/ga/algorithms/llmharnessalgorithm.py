@@ -25,7 +25,6 @@ from pynguin.large_language_model.llmagent import (
     get_context_tool_instructions,
     get_importable_module_path,
     get_visibility_instructions,
-    seed_module_context,
 )
 from pynguin.large_language_model.llmtestcasehandler import (
     LLMGeneration,
@@ -200,7 +199,6 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             module_path=get_importable_module_path(),
             tool_instructions=get_context_tool_instructions(),
             search_instructions=self._search_instructions(),
-            module_context=seed_module_context(),
             session_info=self._session_info(),
             visibility_instructions=get_visibility_instructions(),
         )

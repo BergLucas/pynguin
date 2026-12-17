@@ -128,7 +128,6 @@ def _run_conversation_probe(algorithm) -> dict:
 
     algorithm.model.run_harness.side_effect = fake_run_harness
     with (
-        patch.object(harness_module, "seed_module_context", return_value="overview"),
         patch.object(harness_module, "get_importable_module_path", return_value="m.py"),
         patch.object(harness_module, "get_visibility_instructions", return_value=""),
         patch.object(harness_module, "get_context_tool_instructions", return_value=""),
@@ -146,7 +145,6 @@ def test_generate_tests_runs_conversation(algorithm):
 
     algorithm.model.run_harness.side_effect = fake_run_harness
     with (
-        patch.object(harness_module, "seed_module_context", return_value="overview"),
         patch.object(harness_module, "get_importable_module_path", return_value="m.py"),
         patch.object(harness_module, "get_visibility_instructions", return_value=""),
         patch.object(harness_module, "get_context_tool_instructions", return_value=""),

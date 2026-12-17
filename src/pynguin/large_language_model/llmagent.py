@@ -123,6 +123,12 @@ class _HarnessToolState:
     context_withdrawn: bool = False
     """Whether the context tools hit their budget and were withdrawn."""
 
+    seen_context_calls: set[str] = dataclasses.field(default_factory=set)
+    """The (name, arguments) context calls already served since the last
+    submission.  Serving one twice answers identically and only burns budget, so
+    repeats are refused; ``submit_tests`` and ``run_search`` clear the set
+    because they change what the coverage tools answer."""
+
     def serve(self, calls: list[dict], messages: list[dict]) -> tuple[bool, list[dict]]:
         """Serves one assistant turn's tool calls, appending the results to the messages.
 
@@ -141,10 +147,17 @@ class _HarnessToolState:
         for call in calls:
             name = call["function"]["name"]
             arguments = call["function"]["arguments"]
+            key = f"{name}|{arguments or ''}"
             if name in self.context_names and self.context_withdrawn:
                 result = (
                     f"Context-tool budget of {max_calls} calls exhausted: work on "
                     "from what you already read, or run and submit tests."
+                )
+            elif name in self.context_names and key in self.seen_context_calls:
+                result = (
+                    f"{name}: you already called this with these arguments and the "
+                    "answer is in this conversation; nothing changed since. Write "
+                    "and submit tests instead of re-reading."
                 )
             else:
                 try:
@@ -160,8 +173,12 @@ class _HarnessToolState:
                         _logger.exception("Harness tool %s failed", name)
                         result = f"{name} failed: {e!r}. Try again or call finish."
                     finished = finished or name == "finish"
+                    if name in {"submit_tests", "run_search"}:
+                        # The suite changed: coverage views are worth re-reading.
+                        self.seen_context_calls.clear()
                 elif name in self.context_names and self.toolkit is not None:
                     self.context_calls += 1
+                    self.seen_context_calls.add(key)
                     result = self.toolkit.call(name, parsed)
                     if budget is not None and self.context_calls >= budget:
                         self.context_withdrawn = True

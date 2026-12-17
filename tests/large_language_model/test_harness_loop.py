@@ -191,13 +191,34 @@ def test_failed_turn_ends_conversation(agent, toolkit, handlers):
     handlers["finish"].assert_not_called()
 
 
+def test_repeated_context_call_refused_until_suite_changes(agent, toolkit, handlers):
+    # The same (tool, arguments) twice answers identically: the repeat is refused
+    # with a pointer back to the conversation. submit_tests changes what the
+    # coverage tools answer, so it re-opens the call.
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {})]),
+        _assistant(tool_calls=[("read_module", {})]),
+        _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
+        _assistant(tool_calls=[("read_module", {})]),
+        _assistant(tool_calls=[("finish", {})]),
+    ]
+    _content, finished = _run(agent, toolkit, handlers)
+
+    assert finished
+    # Served, refused, (submit), served again.
+    assert toolkit.call.call_count == 2
+    refused = agent.turns[2][-1]["content"]
+    assert "already called" in refused
+    assert "submit" in refused
+
+
 def test_no_default_call_budget(agent, toolkit, handlers):
     # context_tools_max_calls defaults to None: the model decides, nothing is
     # withdrawn.
     agent.script[:] = [
-        _assistant(tool_calls=[("read_module", {})]),
-        _assistant(tool_calls=[("read_module", {})]),
-        _assistant(tool_calls=[("read_module", {})]),
+        _assistant(tool_calls=[("read_module", {"start_line": 1})]),
+        _assistant(tool_calls=[("read_module", {"start_line": 11})]),
+        _assistant(tool_calls=[("read_module", {"start_line": 21})]),
         _assistant(tool_calls=[("finish", {})]),
     ]
     schemas = [{"type": "function", "function": {"name": "finish"}}]

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import ast
 import collections
 import datetime
 import time
@@ -385,6 +386,70 @@ def test_finish_guard_accepts_after_repeated_refusals(algorithm):
     algorithm._submissions += 1
     algorithm._guard_refusals = 0
     assert algorithm._finish_guard() is not None
+
+
+def test_inline_preamble_moves_definitions_into_tests():
+    source = (
+        "import numpy as np\n"
+        "CONST = 3\n\n"
+        "class FakeMech:\n    def call(self): return np.zeros(CONST)\n\n"
+        "def helper(x):\n    return x * 2\n\n\n"
+        'def test_a():\n    """Doc."""\n    assert helper(2) == 4\n\n\n'
+        "def test_b():\n    assert FakeMech().call().shape == (3,)\n"
+    )
+    inlined = harness_module._inline_module_preamble(source)
+    # Each test carries the preamble after its docstring (copied, not moved: the
+    # module level keeps its definitions, which the deserializer ignores);
+    # imports stay outside, the deserializer hoists them itself.
+    for name in ("class FakeMech", "def helper", "CONST = 3"):
+        assert inlined.count(name) == 3
+    assert inlined.count("import numpy as np") == 1
+    assert '"Doc."' in inlined or '"""Doc."""' in inlined
+    # The inlined source still parses and the tests reference the helpers.
+    tree = ast.parse(inlined)
+    tests = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+    assert len(tests) == 2
+    assert all(len(t.body) > 2 for t in tests)
+
+
+def test_inline_preamble_strips_decorators_from_the_copy():
+    source = (
+        "import pytest\n\n"
+        "@pytest.fixture\n"
+        "def data():\n    return [1]\n\n\n"
+        "def test_a():\n    assert data() == [1]\n"
+    )
+    inlined = harness_module._inline_module_preamble(source)
+    # The inlined copy is a plain function (a FixtureFunction object bound to
+    # its name would not be callable); the module-level original keeps it.
+    assert inlined.count("@pytest.fixture") == 1
+    assert "def data():" in inlined
+
+
+def test_inline_preamble_noop_without_preamble():
+    source = "import numpy as np\n\n\ndef test_a():\n    assert np\n"
+    assert harness_module._inline_module_preamble(source) == source
+    broken = "def test_a(:\n"
+    assert harness_module._inline_module_preamble(broken) == broken
+
+
+def test_submit_suite_inlines_the_preamble(algorithm):
+    captured: dict = {}
+
+    def fake_deserialize(code, **_kwargs):
+        captured["code"] = code
+        return _result()
+
+    with (
+        patch.object(harness_module, "deserialize_code_to_testcases", side_effect=fake_deserialize),
+        patch.object(algorithm, "_refresh_coverage_snapshot"),
+        patch.object(harness_module, "TestCaseChromosome", MagicMock(spec=tcc.TestCaseChromosome)),
+    ):
+        algorithm._tool_submit_suite({
+            "code": "class Fake:\n    x = 1\n\n\ndef test_a():\n    assert Fake.x == 1\n"
+        })
+    assert captured["code"].count("class Fake") == 2  # module level + inlined into the test
+    assert "def test_a" in captured["code"]
 
 
 def test_replace_test_replaces_one_function(algorithm):

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import datetime
 import logging
 import re
@@ -184,6 +185,72 @@ def _delete_function(source: str, name: str) -> str | None:
     lines = source.splitlines(keepends=True)
     first, last = span
     return "".join(lines[: first - 1]) + "".join(lines[last:])
+
+
+_PRELUDE_KINDS = ast.ClassDef | ast.FunctionDef | ast.Assign | ast.AnnAssign
+
+
+def _inline_module_preamble(source: str) -> str:
+    """Copies the module-level definitions of a suite into every test function.
+
+    The deserialiser reads each ``test_`` function in isolation: a module-level
+    fake class or helper function -- the very idiom with which an agent covers
+    hardware-bound modules (subclass the SUT, drive it with fakes) -- is gone
+    by the time the test runs, and the test degrades to its uncovered-name
+    leftovers.  Inlining the preamble as the first statements of each test
+    body keeps that idiom alive through deserialisation, execution, and the
+    exported suite (the deserialiser turns nested classes into dynamic
+    ``type(...)`` assignments and keeps the rest verbatim).
+
+    Imports stay out: the deserialiser hoists the module imports a function
+    references on its own.  Anything that does not parse is returned as-is for
+    the deserialiser to report.
+
+    Args:
+        source: The suite source code.
+
+    Returns:
+        The source with the preamble (classes, helper functions, constants)
+        repeated at the top of every test function, or the input unchanged
+        when there is no preamble to move.
+    """
+    try:
+        module = ast.parse(source)
+    except SyntaxError:
+        return source
+    prelude = [
+        node
+        for node in module.body
+        if isinstance(node, _PRELUDE_KINDS)
+        and not (isinstance(node, ast.FunctionDef) and node.name.startswith("test_"))
+    ]
+    tests = [
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+    ]
+    if not prelude or not tests:
+        return source
+    prelude = [copy.deepcopy(node) for node in prelude]
+    for node in prelude:
+        # A module-level decorator (``@pytest.fixture``) wraps the function into
+        # an object that is not callable inside a test body; in the copy the
+        # definition is what the test needs, so drop the decorators.
+        if isinstance(node, ast.FunctionDef):
+            node.decorator_list = []
+    for test in tests:
+        body = list(test.body)
+        start = 0
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            start = 1  # keep the docstring first
+        test.body = [*body[:start], *copy.deepcopy(prelude), *body[start:]]
+    ast.fix_missing_locations(module)
+    return ast.unparse(module)
 
 
 def _render_archive_source(solutions: Iterable[Any]) -> str:
@@ -623,7 +690,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 " `code`, or build it with replace_test first."
             )
         result = deserialize_code_to_testcases(
-            python_code,
+            _inline_module_preamble(python_code),
             test_cluster=self._test_cluster,
             create_assertions=True,
         )

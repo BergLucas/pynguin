@@ -207,7 +207,6 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         handlers: dict[str, Any] = {
             "submit_tests": self._tool_submit_tests,
             "time_left": self._tool_time_left,
-            "generation_speed": self._tool_generation_speed,
             "finish": self._tool_finish,
         }
         schemas = self._harness_tool_schemas()
@@ -285,15 +284,6 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 [],
             ),
             _harness_tool(
-                "generation_speed",
-                "Report your generation speed: the output tokens per second this"
-                " endpoint has produced for you on average so far. Size what you"
-                " can still write by it: a test function costs roughly 50-100"
-                " output tokens to generate.",
-                {},
-                [],
-            ),
-            _harness_tool(
                 "finish",
                 "End the session: the tests submitted so far form the final suite."
                 " Only call this when you cannot improve coverage any further.",
@@ -357,8 +347,8 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             " session ends at a hard deadline and only submitted tests survive."
             " A failing submission costs nothing but that round.",
             "- Before writing a big suite or running a search, check `time_left`"
-            " and `generation_speed` and size the work to what is still"
-            " affordable.",
+            " (it also reports your generation speed) and size the work to what"
+            " is still affordable.",
         ]
         if config.configuration.large_language_model.harness_search is not None:
             lines.append(
@@ -541,7 +531,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
 
         The answer carries the generation speed too: a model that checks its
         budget to pace itself needs the rate to turn seconds into work, and it
-        measurably does not call ``generation_speed`` on its own.
+        measurably does not ask for the speed on its own.
 
         Args:
             arguments: The JSON-decoded tool arguments (unused).
@@ -555,17 +545,6 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         if left <= 0:
             return "time_left: the budget is used up; submit anything left and finish."
         return f"time_left: {left:.0f} of the budget's seconds are left; {self._speed_text()}."
-
-    def _tool_generation_speed(self, arguments: dict) -> str:
-        """Runs the ``generation_speed`` tool.
-
-        Args:
-            arguments: The JSON-decoded tool arguments (unused).
-
-        Returns:
-            The average output-token rate, or that no call completed yet.
-        """
-        return f"generation_speed: {self._speed_text()}."
 
     def _speed_text(self) -> str:
         """The session's output-token rate as prose, for the pace tools.

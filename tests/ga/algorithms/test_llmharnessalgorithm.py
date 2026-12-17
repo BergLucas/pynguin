@@ -103,13 +103,13 @@ def test_search_tool_offered_only_with_config(algorithm):
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" not in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "time_left", "generation_speed", "finish"]
+    assert names == ["submit_tests", "time_left", "finish"]
 
     config.configuration.large_language_model.harness_search = config.Algorithm.MOSA
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "run_search", "time_left", "generation_speed", "finish"]
+    assert names == ["submit_tests", "run_search", "time_left", "finish"]
 
 
 def _run_conversation_probe(algorithm) -> dict:
@@ -267,17 +267,19 @@ def test_time_left_reports_the_budget(algorithm):
     out = algorithm._tool_time_left({})
     assert "119" in out or "120" in out
     # The pace answer the model gets must carry the speed too: weak models
-    # measure their budget but never call generation_speed on their own.
+    # never ask for the rate on their own.
     assert "speed" in out
     algorithm._deadline = time.monotonic() - 1
     assert "used up" in algorithm._tool_time_left({})
 
 
-def test_generation_speed_reports_the_rate(algorithm):
-    assert "no completed LLM call" in algorithm._tool_generation_speed({})
+def test_the_speed_text_carries_the_rate(algorithm):
+    assert "no completed LLM call" in algorithm._speed_text()
     algorithm.model.llm_output_tokens = 900
     algorithm.model.llm_calls_timer = int(180e9)  # 180 seconds
-    assert "5 output tokens/s" in algorithm._tool_generation_speed({})
+    speed = algorithm._speed_text()
+    assert "speed 5 output tokens/s" in speed
+    assert "test function" in speed
 
 
 def test_session_info_states_start_and_budget(algorithm):

@@ -103,26 +103,27 @@ def test_search_tool_offered_only_with_config(algorithm):
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" not in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "budget_left", "finish"]
+    assert names == ["submit_tests", "budget_left"]
 
     config.configuration.large_language_model.harness_search = config.Algorithm.MOSA
     conversation = _run_conversation_probe(algorithm)
     assert "run_search" in conversation["handlers"]
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
-    assert names == ["submit_tests", "run_search", "budget_left", "finish"]
+    assert names == ["submit_tests", "run_search", "budget_left"]
 
 
 def _run_conversation_probe(algorithm) -> dict:
     """Opens the conversation with a mocked agent loop and captures its arguments."""
     captured: dict = {}
 
-    def fake_run_harness(request, prompt, toolkit, schemas, handlers, **_kwargs):
+    def fake_run_harness(request, prompt, toolkit, schemas, handlers, **kwargs):
         captured.update(
             request=request,
             prompt=prompt,
             toolkit=toolkit,
             schemas=schemas,
             handlers=handlers,
+            kwargs=kwargs,
         )
         return "done", True
 
@@ -139,8 +140,7 @@ def _run_conversation_probe(algorithm) -> dict:
 def test_generate_tests_runs_conversation(algorithm):
     config.configuration.large_language_model.harness_search = None
 
-    def fake_run_harness(_request, _prompt, _toolkit, _schemas, handlers, **_kwargs):
-        handlers["finish"]({})
+    def fake_run_harness(_request, _prompt, _toolkit, _schemas, _handlers, **_kwargs):
         return "done", True
 
     algorithm.model.run_harness.side_effect = fake_run_harness
@@ -290,6 +290,38 @@ def test_session_info_states_start_and_budget(algorithm):
     assert "budget_left()" in info
     today = datetime.datetime.now(datetime.timezone.utc).date()
     assert today.strftime("%Y-%m-%d") in info
+
+
+def test_finish_guard_ends_when_goals_are_covered(algorithm):
+    algorithm.resources_left = lambda: True
+    assert len(algorithm._archive.covered_goals) < 3  # the fixture starts uncovered
+    algorithm._archive.covered_goals = {"g1", "g2", "g3"}
+    assert algorithm._archive.uncovered_goals == []
+    assert algorithm._finish_guard() is None
+
+
+def test_finish_guard_ends_when_the_budget_is_out(algorithm):
+    algorithm.resources_left = lambda: False
+    assert algorithm._finish_guard() is None
+
+
+def test_finish_guard_sends_an_early_give_up_back(algorithm):
+    algorithm.resources_left = lambda: True
+    algorithm._submissions = 0
+    message = algorithm._finish_guard()
+    assert message is not None
+    assert "not submitted any test" in message
+
+
+def test_finish_guard_lists_the_uncovered_goals(algorithm):
+    algorithm.resources_left = lambda: True
+    algorithm._submissions = 1
+    algorithm._coverage_summary = lambda: "After 1 round, 2/3 goals covered."
+    message = algorithm._finish_guard()
+    assert message is not None
+    assert "1 of 3 goals are still uncovered" in message
+    assert "2/3 goals covered" in message
+    assert "get_coverage_overview" in message
 
 
 def test_search_instructions_only_mention_run_search_when_configured(algorithm):

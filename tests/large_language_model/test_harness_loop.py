@@ -106,17 +106,17 @@ def toolkit():
 def handlers():
     return {
         "submit_tests": MagicMock(return_value="1 test runs, goals 1/3."),
-        "finish": MagicMock(return_value="done"),
     }
 
 
-def _run(agent, toolkit, handlers, schemas=None, max_turns=10):
+def _run(agent, toolkit, handlers, *, schemas=None, finish_guard=None, max_turns=10):
     return agent.run_harness(
         _request(),
         _prompt(),
         toolkit,
         schemas if schemas is not None else [],
         handlers,
+        finish_guard=finish_guard,
         max_turns=max_turns,
     )
 
@@ -125,14 +125,13 @@ def test_conversation_serves_harness_and_context_tools(agent, toolkit, handlers)
     agent.script[:] = [
         _assistant(tool_calls=[("read_module", {"offset": 1})]),
         _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
-        _assistant(tool_calls=[("finish", {})]),
+        _assistant(content="Done, everything is covered."),
     ]
     _content, finished = _run(agent, toolkit, handlers)
 
     assert finished
     toolkit.call.assert_called_once_with("read_module", {"offset": 1})
     handlers["submit_tests"].assert_called_once_with({"code": "def test_f(): pass"})
-    handlers["finish"].assert_called_once_with({})
     # The conversation is persistent: every later turn carries all earlier messages.
     roles = [message["role"] for message in agent.turns[-1]]
     assert roles == [
@@ -148,7 +147,7 @@ def test_conversation_serves_harness_and_context_tools(agent, toolkit, handlers)
 def test_plain_answer_with_code_is_submitted(agent, toolkit, handlers):
     agent.script[:] = [
         _assistant(content="```python\ndef test_f(): pass\n```"),
-        _assistant(tool_calls=[("finish", {})]),
+        _assistant(content="Done."),
     ]
     _content, finished = _run(agent, toolkit, handlers)
 
@@ -156,29 +155,54 @@ def test_plain_answer_with_code_is_submitted(agent, toolkit, handlers):
     handlers["submit_tests"].assert_called_once_with({"code": "```python\ndef test_f(): pass\n```"})
 
 
-def test_plain_answer_without_code_is_nudged_then_ends(agent, toolkit, handlers, monkeypatch):
-    monkeypatch.setattr("pynguin.large_language_model.llmagent._MAX_EMPTY_ANSWER_NUDGES", 1)
+def test_plain_answer_ends_the_session_when_the_guard_accepts(agent, toolkit, handlers):
+    guard = MagicMock(return_value=None)
+    agent.script[:] = [_assistant(content="All goals are covered, I am done.")]
+    content, finished = _run(agent, toolkit, handlers, finish_guard=guard)
+
+    assert finished
+    assert content == "All goals are covered, I am done."
+    guard.assert_called_once()
+    assert len(agent.turns) == 1
+
+
+def test_guard_refusal_sends_the_model_back_to_work(agent, toolkit, handlers):
+    # The guard answers while work is left; when it finally returns None, the
+    # session ends. The refusal text reaches the model as a user message.
+    verdicts = ["Not everything is covered yet: 2 of 3 goals are uncovered.", None]
     agent.script[:] = [
-        _assistant(content="I will write the tests now."),
-        _assistant(content="Still thinking."),
+        _assistant(content="I think I am done."),
+        _assistant(tool_calls=[("submit_tests", {"code": "def test_g(): pass"})]),
+        _assistant(content="Now everything is covered."),
     ]
+    content, finished = _run(agent, toolkit, handlers, finish_guard=lambda: verdicts.pop(0))
+
+    assert finished
+    assert content == "Now everything is covered."
+    handlers["submit_tests"].assert_called_once()
+    refusal = agent.turns[1][-1]
+    assert refusal["role"] == "user"
+    assert "Not everything is covered" in refusal["content"]
+
+
+def test_plain_answer_without_guard_ends_immediately(agent, toolkit, handlers):
+    agent.script[:] = [_assistant(content="I will write the tests now.")]
     content, finished = _run(agent, toolkit, handlers)
 
-    assert not finished
-    assert content == "Still thinking."
+    assert finished
+    assert content == "I will write the tests now."
     handlers["submit_tests"].assert_not_called()
-    assert agent.turns[1][-1]["role"] == "user"
 
 
-def test_finish_stops_even_with_more_turns_budget(agent, toolkit, handlers):
-    agent.script[:] = [_assistant(tool_calls=[("finish", {})])]
+def test_plain_answer_stops_even_with_more_turns_budget(agent, toolkit, handlers):
+    agent.script[:] = [_assistant(content="done")]
     _content, finished = _run(agent, toolkit, handlers)
 
     assert finished
     assert len(agent.turns) == 1
 
 
-def test_turn_bound_without_finish(agent, toolkit, handlers):
+def test_turn_bound(agent, toolkit, handlers):
     agent.script[:] = [_assistant(tool_calls=[("submit_tests", {"code": "x"})])] * 3
     _content, finished = _run(agent, toolkit, handlers, max_turns=3)
 
@@ -192,7 +216,7 @@ def test_failed_turn_ends_conversation(agent, toolkit, handlers):
 
     assert not finished
     assert content is None
-    handlers["finish"].assert_not_called()
+    handlers["submit_tests"].assert_not_called()
 
 
 def test_tool_call_log_carries_the_result_text(toolkit, handlers):
@@ -208,7 +232,7 @@ def test_tool_call_log_carries_the_result_text(toolkit, handlers):
         "id": "c1",
         "function": {"name": "read_module", "arguments": "{}"},
     }
-    _finished, log = state.serve([call], messages)
+    log = state.serve([call], messages)
     assert log[0]["name"] == "read_module"
     assert log[0]["result"] == toolkit.call.return_value
     assert log[0]["result_chars"] == len(toolkit.call.return_value)
@@ -223,7 +247,7 @@ def test_repeated_context_call_refused_until_suite_changes(agent, toolkit, handl
         _assistant(tool_calls=[("read_module", {})]),
         _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
         _assistant(tool_calls=[("read_module", {})]),
-        _assistant(tool_calls=[("finish", {})]),
+        _assistant(content="done"),
     ]
     _content, finished = _run(agent, toolkit, handlers)
 
@@ -237,14 +261,14 @@ def test_repeated_context_call_refused_until_suite_changes(agent, toolkit, handl
 
 def test_repeated_refusals_withdraw_the_context_tools(agent, toolkit, handlers):
     # A model that keeps repeating after the refusal loses the context tools:
-    # after MAX_REPEAT_REFUSALS consecutive refusals they are gone from the
+    # after _MAX_REPEAT_REFUSALS consecutive refusals they are gone from the
     # schemas and every further context call answers with the withdrawal notice.
     calls = [("read_module", {})]
     agent.script[:] = (
         [_assistant(tool_calls=calls)]  # served
         + [_assistant(tool_calls=calls)] * 3  # refusals; the 3rd withdraws
         + [_assistant(tool_calls=calls)]  # answers with the withdrawal notice
-        + [_assistant(tool_calls=[("finish", {})])]
+        + [_assistant(content="done")]
     )
     _content, finished = _run(agent, toolkit, handlers)
 
@@ -265,7 +289,7 @@ def test_a_new_call_resets_the_repeat_counter(agent, toolkit, handlers):
         _assistant(tool_calls=[("read_module", {"offset": 1})]),  # refused
         _assistant(tool_calls=[("read_module", {"offset": 11})]),  # served, resets
         _assistant(tool_calls=[("read_module", {"offset": 1})]),  # refused, not withdrawn
-        _assistant(tool_calls=[("finish", {})]),
+        _assistant(content="done"),
     ]
     _content, finished = _run(agent, toolkit, handlers)
     assert finished
@@ -280,10 +304,9 @@ def test_no_default_call_budget(agent, toolkit, handlers):
         _assistant(tool_calls=[("read_module", {"offset": 1})]),
         _assistant(tool_calls=[("read_module", {"offset": 11})]),
         _assistant(tool_calls=[("read_module", {"offset": 21})]),
-        _assistant(tool_calls=[("finish", {})]),
+        _assistant(content="done"),
     ]
-    schemas = [{"type": "function", "function": {"name": "finish"}}]
-    _content, finished = _run(agent, toolkit, handlers, schemas=schemas)
+    _content, finished = _run(agent, toolkit, handlers)
 
     assert finished
     assert toolkit.call.call_count == 3
@@ -296,25 +319,26 @@ def test_context_tool_budget_withdraws_context_tools_only(agent, toolkit, handle
     agent.script[:] = [
         _assistant(tool_calls=[("read_module", {})]),
         _assistant(tool_calls=[("read_module", {})]),
-        _assistant(tool_calls=[("finish", {})]),
+        _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
+        _assistant(content="done"),
     ]
-    schemas = [{"type": "function", "function": {"name": "finish"}}]
+    schemas = [{"type": "function", "function": {"name": "submit_tests"}}]
     _content, finished = _run(agent, toolkit, handlers, schemas=schemas)
 
     assert finished
     toolkit.call.assert_called_once()
-    # The second read was refused, but finish (a harness tool) still worked.
+    # The second read was refused, but submit_tests (a harness tool) still worked.
     assert "exhausted" in agent.turns[2][-1]["content"]
     # The third turn was offered the harness tools only.
     third_tools = [schema["function"]["name"] for schema in agent.requests[2].tools]
-    assert third_tools == ["finish"]
+    assert third_tools == ["submit_tests"]
 
 
 def test_handler_exception_becomes_tool_result(agent, toolkit, handlers):
     handlers["submit_tests"].side_effect = RuntimeError("kaboom")
     agent.script[:] = [
         _assistant(tool_calls=[("submit_tests", {"code": "def test_f(): pass"})]),
-        _assistant(tool_calls=[("finish", {})]),
+        _assistant(content="done"),
     ]
     _content, finished = _run(agent, toolkit, handlers)
 
@@ -327,7 +351,7 @@ def test_handler_exception_becomes_tool_result(agent, toolkit, handlers):
 def test_unknown_tool_gets_notice(agent, toolkit, handlers):
     agent.script[:] = [
         _assistant(tool_calls=[("frobnicate", {})]),
-        _assistant(tool_calls=[("finish", {})]),
+        _assistant(content="done"),
     ]
     _content, finished = _run(agent, toolkit, handlers)
 

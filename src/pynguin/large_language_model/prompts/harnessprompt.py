@@ -14,8 +14,8 @@ class HarnessPrompt(Prompt):
     """Prompt that opens the ``LLM_HARNESS`` conversation.
 
     It describes the harness tools the model drives the session with: the context
-    tools plus ``submit_tests``, ``budget_left`` and ``finish``
-    and, when ``large_language_model.harness_search`` is set, ``run_search``.  The
+    tools plus ``submit_tests`` and ``budget_left``, and, when
+    ``large_language_model.harness_search`` is set, ``run_search``.  The
     model starts with no view on the module under test and fetches one with the
     tools.  Unlike the other prompts, this one is not a single query:
     the agent keeps the conversation alive and appends the tool results to it (see
@@ -43,7 +43,7 @@ class HarnessPrompt(Prompt):
             tool_instructions: Prose describing the context tools (see
                 ``llmagent.get_context_tool_instructions``).
             search_instructions: Prose describing the harness tools (``submit_tests``,
-                ``run_search``, ``finish``).
+                ``run_search``, ``budget_left``).
             session_info: Prose stating when the session started and how long its
                 budget is (the wall-clock context the model plans against).
             visibility_instructions: Optional prose describing which members of

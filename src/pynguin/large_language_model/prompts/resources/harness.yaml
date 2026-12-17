@@ -36,8 +36,9 @@ system_message: |
   5. When your own submissions stop finding new coverage, call `run_search` to let a
      genetic search mutate and recombine your tests, then read its result and aim your
      next tests at what is still uncovered.
-  6. When the module is covered as far as you can get, or you run out of ideas, call
-     `finish`.
+  6. When the module is covered as far as you can get, or you run out of ideas,
+     answer without calling a tool: that ends the session (if coverage is still
+     incomplete, you are told so and must keep working).
 
   Global rules that always apply:
   - Use the pytest framework only. Never use the `unittest` module or `TestCase` classes.

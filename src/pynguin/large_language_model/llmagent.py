@@ -71,7 +71,7 @@ from pynguin.utils.openai_key_resolver import get_model_name, require_api_key  #
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
     from types import ModuleType
 
     from pynguin.large_language_model.prompts.prompt import Prompt
@@ -87,10 +87,6 @@ _logger = logging.getLogger(__name__)
 # Several LLMAgent instances exist in one run (search, seeding, assertion generation, ...)
 # and may report concurrently, so their contributions to the shared totals are serialised.
 _STATS_LOCK = threading.Lock()
-
-# How often the harness conversation re-asks a model that answered without calling
-# any tool instead of submitting its tests.
-_MAX_EMPTY_ANSWER_NUDGES = 2
 
 # Consecutive refused repeat calls after which the context tools are withdrawn:
 # a model that keeps repeating a refused read (measured with small models: 50
@@ -140,7 +136,7 @@ class _HarnessToolState:
     withdraw_notice: str = ""
     """The message a withdrawn context call answers with, set when withdrawn."""
 
-    def serve(self, calls: list[dict], messages: list[dict]) -> tuple[bool, list[dict]]:
+    def serve(self, calls: list[dict], messages: list[dict]) -> list[dict]:
         """Serves one assistant turn's tool calls, appending the results to the messages.
 
         Args:
@@ -148,13 +144,12 @@ class _HarnessToolState:
             messages: The conversation; the tool results are appended to it.
 
         Returns:
-            Whether one of the calls was ``finish``, and the tool-call log for the
-            trace (name, arguments, and the full result with its size).
+            The tool-call log for the trace (name, arguments, and the full result
+            with its size).
         """
         max_calls = config.configuration.large_language_model.context_tools_max_calls
         budget = max_calls if max_calls is not None and max_calls > 0 else None
         log: list[dict] = []
-        finished = False
         for call in calls:
             name = call["function"]["name"]
             arguments = call["function"]["arguments"]
@@ -179,8 +174,7 @@ class _HarnessToolState:
                         )
                     except Exception as e:
                         _logger.exception("Harness tool %s failed", name)
-                        result = f"{name} failed: {e!r}. Try again or call finish."
-                    finished = finished or name == "finish"
+                        result = f"{name} failed: {e!r}. Try again with corrected arguments."
                     if name in {"submit_tests", "run_search"}:
                         # The suite changed: coverage views are worth re-reading.
                         self.seen_context_calls.clear()
@@ -204,7 +198,7 @@ class _HarnessToolState:
                 "result": result,
             })
             messages.append(_tool_message(call["id"], result))
-        return finished, log
+        return log
 
     def _refuse_repeat(self, name: str) -> str:
         """Answers a context call that repeats an already-served one.
@@ -230,7 +224,7 @@ class _HarnessToolState:
         self.withdraw_notice = (
             "You repeated refused reads: the context tools are gone from this "
             "session. Write tests from what is already in this conversation and "
-            "submit them, or call finish."
+            "submit them, or answer without a tool call to stop."
         )
         self.schemas = [
             schema
@@ -863,18 +857,20 @@ class LLMAgent:  # noqa: PLR0904
         harness_schemas: list[dict],
         handlers: dict[str, Any],
         *,
+        finish_guard: Callable[[], str | None] | None = None,
         max_turns: int,
     ) -> tuple[str | None, bool]:
         """Runs the persistent tool-calling conversation of the LLM harness.
 
-        The conversation never ends on a plain answer: the model drives the whole
-        session through tool calls (``submit_tests``, ``run_search``, ``finish``, see
-        ``llmharnessalgorithm``), and the context tools and the harness tools stay
-        attached the whole time.  The conversation
-        grows by one assistant turn and its tool results per round, so the endpoint
-        can reuse its KV cache across turns; it ends when the model calls
-        ``finish``, when it produced no tool call twice in a row after a nudge, or
-        after ``max_turns``.
+        The model drives the whole session through tool calls (``submit_tests``,
+        ``run_search``, see ``llmharnessalgorithm``) beside the context tools, and
+        ends it by answering without a tool call, like an agent that simply stops
+        calling tools.  Such a plain answer goes through ``finish_guard`` first:
+        it returns None to let the session end, or the message the model gets
+        back instead (e.g. that coverage is incomplete, so it should keep
+        working).  The conversation grows by one assistant turn and its tool
+        results per round, so the endpoint can reuse its KV cache across turns;
+        it also ends after ``max_turns``.
 
         Each assistant turn is written to the LLM call trace as one record with
         purpose ``harness`` and the log of the tool calls it led to.
@@ -888,12 +884,14 @@ class LLMAgent:  # noqa: PLR0904
             harness_schemas: The OpenAI schemas of the harness tools.
             handlers: Maps a harness tool name to a callable that takes the
                 JSON-decoded arguments and returns the result string for the model.
-                The name ``finish`` ends the conversation after its result.
+            finish_guard: Consulted when the model answers without a tool call.
+                None accepts the end of the session, a string is sent back to the
+                model instead and the conversation continues.
             max_turns: The maximum number of assistant turns.
 
         Returns:
             The last text content of the conversation (None if no turn returned any),
-            and whether the model called ``finish``.
+            and whether the session ended.
         """
         context_schemas = toolkit.schemas() if toolkit is not None else []
         context_names = {schema["function"]["name"] for schema in context_schemas}
@@ -905,7 +903,6 @@ class LLMAgent:  # noqa: PLR0904
         )
         messages: list[dict[str, Any]] = [dict(message) for message in request.messages]
         content: str | None = None
-        nudges = 0
 
         for _turn in range(max(2, max_turns)):
             turn_request = dataclasses.replace(request, tools=state.schemas or None)
@@ -938,39 +935,30 @@ class LLMAgent:  # noqa: PLR0904
                             },
                         }
                     ]
-                elif nudges < _MAX_EMPTY_ANSWER_NUDGES:
-                    nudges += 1
-                    messages.extend([
-                        {"role": "assistant", "content": message.content or ""},
-                        {
-                            "role": "user",
-                            "content": (
-                                "Call one of the tools now: submit_tests with your"
-                                " tests, run_search, or finish."
-                            ),
-                        },
-                    ])
-                    self._finish_harness_turn(record, record.response, usage, started)
-                    continue
                 else:
+                    # A plain answer is the model trying to end the session; the
+                    # guard either accepts that or sends it back to work.
+                    verdict = finish_guard() if finish_guard is not None else None
+                    messages.append({"role": "assistant", "content": message.content or ""})
                     self._finish_harness_turn(record, record.response, usage, started)
-                    return content, False
+                    if verdict is None:
+                        return content, True
+                    messages.append({"role": "user", "content": verdict})
+                    continue
 
             messages.append({
                 "role": "assistant",
                 "content": message.content or "",
                 "tool_calls": calls,
             })
-            finished, tool_log = state.serve(calls, messages)
+            tool_log = state.serve(calls, messages)
             if tool_log:
                 count(RuntimeVariable.LLMContextToolCalls, len(tool_log))
             record.tool_calls = tool_log
             self._finish_harness_turn(record, record.response, usage, started)
-            if finished:
-                return content, True
 
         _logger.warning(
-            "The harness conversation reached its %d-turn bound without calling finish.",
+            "The harness conversation reached its %d-turn bound.",
             max_turns,
         )
         return content, False

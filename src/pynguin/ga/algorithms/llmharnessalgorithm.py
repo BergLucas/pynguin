@@ -155,9 +155,10 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
     executes and measures (with the failures and the coverage gain reported back into
     the conversation), and -- when ``large_language_model.harness_search`` is set --
     asks for a genetic search over the tests it has contributed so far.  The
-    conversation ends when the model calls ``finish`` or the turn or search budget is
-    used up; the suite is whatever the archive kept from all submissions and search
-    generations.
+    conversation ends when the model answers without calling a tool (accepted by
+    the finish guard once the goals are covered or nothing can be gained), or
+    when the turn or search budget is used up; the suite is whatever the archive
+    kept from all submissions and search generations.
     """
 
     _logger = logging.getLogger(__name__)
@@ -207,7 +208,6 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         handlers: dict[str, Any] = {
             "submit_tests": self._tool_submit_tests,
             "budget_left": self._tool_budget_left,
-            "finish": self._tool_finish,
         }
         schemas = self._harness_tool_schemas()
         if llm_config.harness_search is not None:
@@ -223,6 +223,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             toolkit,
             schemas,
             handlers,
+            finish_guard=self._finish_guard,
             max_turns=llm_config.harness_max_turns,
         )
 
@@ -250,7 +251,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         """The OpenAI schemas of the harness tools for the current configuration.
 
         Returns:
-            ``submit_tests`` and ``finish``, plus ``run_search`` when
+            ``submit_tests``, plus ``run_search`` when
             ``large_language_model.harness_search`` is set.
         """
         llm_config = config.configuration.large_language_model
@@ -280,13 +281,6 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 " the budget runs out and your unsubmitted work is lost. Call it"
                 " before starting anything long (a big suite, a search) to decide"
                 " how much you can still afford.",
-                {},
-                [],
-            ),
-            _harness_tool(
-                "finish",
-                "End the session: the tests submitted so far form the final suite."
-                " Only call this when you cannot improve coverage any further.",
                 {},
                 [],
             ),
@@ -340,9 +334,9 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         lines = [
             "Harness tools: Pynguin runs them and answers in this conversation (see"
             " their schemas). Rules that govern them:",
-            "- Every answer you give must call a tool: a reply that only describes"
-            " what you will do next does nothing. Write the tests directly into"
-            " the `submit_tests(code=...)` call instead of announcing them.",
+            "- Do the work with tool calls, not with prose: describing the tests"
+            " you plan to write does nothing, write them directly into the"
+            " `submit_tests(code=...)` call.",
             "- Submit tests as you go instead of saving them for the end: the"
             " session ends at a hard deadline and only submitted tests survive."
             " A failing submission costs nothing but that round.",
@@ -509,21 +503,40 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             f"/{self._number_of_goals} ({delta:+d}), suite {tests_before} ->"
             f" {tests_after} tests. "
             + self._coverage_summary()
-            + " Look at what is still uncovered and write tests for it, or finish."
+            + " Look at what is still uncovered and write tests for it."
         )
 
-    def _tool_finish(self, arguments: dict) -> str:
-        """Runs the ``finish`` tool; the agent loop ends after this result.
+    def _finish_guard(self) -> str | None:
+        """Judges the model's attempt to end the session with a plain answer.
 
-        Args:
-            arguments: The JSON-decoded tool arguments (unused).
+        A plain answer is the agent-loop way of finishing; it is only accepted
+        when the goals are covered or nothing can be gained anymore, so a model
+        that gives up early is sent back to work instead of ending the run with
+        a half-covered module.
 
         Returns:
-            The closing message for the model.
+            None to end the session, or the message the model gets back
+            instead.
         """
+        if not self.resources_left():
+            return None
+        uncovered = len(self._archive.uncovered_goals)
+        if uncovered == 0:
+            return None
+        if not self._submissions and not self._search_calls:
+            return (
+                "You have not submitted any test yet, so the suite is empty and"
+                " nothing is covered. Write tests for the uncovered callables you"
+                " already read and call submit_tests with them."
+            )
         return (
-            f"Session finished after {self._submissions} submissions with"
-            f" {len(self._archive.solutions)} tests in the suite."
+            f"Not everything is covered yet: {uncovered} of"
+            f" {self._number_of_goals} goals are still uncovered."
+            f" {self._coverage_summary()}"
+            " Look at what is still uncovered with get_coverage_overview or"
+            " get_function_coverage, write tests for it, and submit them. Answer"
+            " without a tool call again only when you truly cannot improve the"
+            " coverage further."
         )
 
     def _tool_budget_left(self, arguments: dict) -> str:
@@ -543,7 +556,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             return f"budget_left: this session has no wall-clock limit; {self._speed_text()}."
         left = self._deadline - time.monotonic()
         if left <= 0:
-            return "budget_left: the budget is used up; submit anything left and finish."
+            return "budget_left: the budget is used up; submit anything left."
         return f"budget_left: {left:.0f} of the budget's seconds are left; {self._speed_text()}."
 
     def _speed_text(self) -> str:

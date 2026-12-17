@@ -590,7 +590,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         rate = tokens / seconds
         return (
             f"speed {rate:.0f} output tokens/s so far (~50-100 tokens per test"
-            f" function, so about {rate / 75:.0f} test functions/s)"
+            f" function, so about {rate / 75:.2f} test functions/s)"
         )
 
     def _session_info(self) -> str:

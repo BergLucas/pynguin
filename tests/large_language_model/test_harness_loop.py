@@ -219,6 +219,33 @@ def test_failed_turn_ends_conversation(agent, toolkit, handlers):
     handlers["submit_tests"].assert_not_called()
 
 
+def test_identical_results_end_a_stuck_conversation(agent, toolkit, handlers):
+    # Even after the withdrawals a weak model may loop on the same call; when
+    # every call keeps answering exactly alike, the conversation is ended
+    # instead of burning the remaining turns.
+    toolkit.call.return_value = "the same answer every time"
+    agent.script[:] = [_assistant(tool_calls=[("read_module", {"offset": 9})])] * 10
+    _content, finished = _run(agent, toolkit, handlers, max_turns=10)
+
+    assert not finished
+    # Ended after _MAX_IDENTICAL_RESULTS identical answers, not after the turns.
+    assert len(agent.turns) < 10
+    assert toolkit.call.call_count <= llmagent._MAX_IDENTICAL_RESULTS
+
+
+def test_varied_results_never_trigger_the_breaker(agent, toolkit, handlers):
+    # Distinct calls answer distinctly: a working session is never broken, even
+    # with more calls than the breaker's threshold.
+    answers = iter(f"1 | line {i}" for i in range(100))
+    toolkit.call.side_effect = lambda *_a, **_k: next(answers)
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": line})]) for line in range(1, 9)
+    ] + [_assistant(content="done")]
+    _content, finished = _run(agent, toolkit, handlers, max_turns=20)
+    assert finished
+    assert toolkit.call.call_count == 8
+
+
 def test_turn_records_show_only_the_new_input(agent, toolkit, handlers, monkeypatch):
     # The opening record carries the prompt; every later record carries only what
     # the model received since its previous answer (the tool results, or the
@@ -245,8 +272,9 @@ def test_turn_records_show_only_the_new_input(agent, toolkit, handlers, monkeypa
     assert "Not everything is covered" in records[2].prompt[0]["content"]
 
 
-def test_tool_call_log_carries_the_result_text(toolkit, handlers):
-    # The trace must show what the tools answered, not only how long it was.
+def test_tool_call_log_points_at_the_result(toolkit, handlers):
+    # The log carries the call and the result size; the result text itself is in
+    # the next turn's record (the prompt the model received), not duplicated here.
     state = llmagent._HarnessToolState(
         schemas=list(toolkit.schemas.return_value),
         context_names={"read_module"},
@@ -260,8 +288,10 @@ def test_tool_call_log_carries_the_result_text(toolkit, handlers):
     }
     log = state.serve([call], messages)
     assert log[0]["name"] == "read_module"
-    assert log[0]["result"] == toolkit.call.return_value
+    assert "result" not in log[0]
     assert log[0]["result_chars"] == len(toolkit.call.return_value)
+    # The text is in the conversation, as the tool message.
+    assert messages[-1]["content"] == toolkit.call.return_value
 
 
 def test_repeated_context_call_refused_until_suite_changes(agent, toolkit, handlers):

@@ -93,6 +93,11 @@ _STATS_LOCK = threading.Lock()
 # identical calls in a row) has nothing more to learn from them.
 _MAX_REPEAT_REFUSALS = 3
 
+# Consecutive tool calls that answered exactly alike after which the conversation
+# is ended: even the withdrawal does not break such a loop (measured: a model
+# that kept calling a withdrawn tool, served the same refusal 52 times).
+_MAX_IDENTICAL_RESULTS = 5
+
 
 @dataclasses.dataclass
 class _HarnessToolState:
@@ -135,6 +140,12 @@ class _HarnessToolState:
 
     withdraw_notice: str = ""
     """The message a withdrawn context call answers with, set when withdrawn."""
+
+    last_result: str | None = None
+    """The previous call's result, to spot a model stuck on identical answers."""
+
+    identical_results: int = 0
+    """How many calls in a row answered exactly like the one before them."""
 
     def serve(self, calls: list[dict], messages: list[dict]) -> list[dict]:
         """Serves one assistant turn's tool calls, appending the results to the messages.
@@ -191,14 +202,41 @@ class _HarnessToolState:
                         ]
                 else:
                     result = f"Unknown tool {name!r}; use one of {sorted(self.handlers)}."
-            log.append({
-                "name": name,
-                "arguments": arguments[:500],
-                "result_chars": len(result),
-                "result": result,
-            })
+            self._log_call(log, name, arguments, result)
             messages.append(_tool_message(call["id"], result))
         return log
+
+    def _log_call(self, log: list[dict], name: str, arguments: str, result: str) -> None:
+        """Records one served call and tracks the identical-result streak.
+
+        Args:
+            log: The trace log to append to.
+            name: The tool's name.
+            arguments: The raw JSON arguments.
+            result: The result string the model got.
+        """
+        if result == self.last_result:
+            self.identical_results += 1
+        else:
+            self.last_result = result
+            self.identical_results = 1
+        log.append({
+            "name": name,
+            "arguments": arguments[:500],
+            "result_chars": len(result),
+            # The result text itself is not repeated here: it is in the next
+            # turn's record, as the prompt message the model got.
+        })
+
+    @property
+    def stuck(self) -> bool:
+        """Whether the model loops on calls that all answer exactly alike.
+
+        Returns:
+            True once ``_MAX_IDENTICAL_RESULTS`` calls in a row got the very
+            same result; further calls can only repeat it.
+        """
+        return self.identical_results >= _MAX_IDENTICAL_RESULTS
 
     def _refuse_repeat(self, name: str) -> str:
         """Answers a context call that repeats an already-served one.
@@ -966,6 +1004,14 @@ class LLMAgent:  # noqa: PLR0904
                 count(RuntimeVariable.LLMContextToolCalls, len(tool_log))
             record.tool_calls = tool_log
             self._finish_harness_turn(record, record.response, usage, started)
+            if state.stuck:
+                # The model loops on calls that all answer exactly alike (the
+                # withdrawals and refusals did not break it): every further turn
+                # repeats one more. End the session with what was submitted.
+                _logger.warning(
+                    "The harness conversation is stuck on identical tool results; ending it."
+                )
+                return content, False
 
         _logger.warning(
             "The harness conversation reached its %d-turn bound.",

@@ -42,7 +42,7 @@ from pynguin.refinement.api_signatures import describe_module_api
 from pynguin.utils.report import CoverageReport, latest_coverage_report
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
     from types import ModuleType
 
@@ -147,6 +147,49 @@ def _truncate_result(name: str, result: str) -> str:
     else:
         how = "call this tool again for a smaller part (e.g. fewer symbols)"
     return head + f"\n[output truncated after {shown} lines: {how} to continue]"
+
+
+def _coverage_hint(annotations: Sequence[Any], start: int, end: int) -> str:
+    """Diagnoses one callable's coverage the way the iteration prompts phrase it.
+
+    The problem-card hints the ``LLM`` arm's iteration prompt carries for every
+    uncovered callable (never reached / a branch outcome never taken) are
+    derivable from the same coverage report the tools serve, so the harness's
+    coverage tools answer with them too: without the hint, a model that sees
+    "0/12 statements" re-guesses why, and a weak model re-guesses forever.
+
+    Args:
+        annotations: The report's line annotations.
+        start: The callable's first line.
+        end: The callable's last line.
+
+    Returns:
+        The hint, or "" when the callable is fully covered.
+    """
+    inside = [line for line in annotations if start <= line.line_no <= end]
+    covered = sum(line.total.covered for line in inside)
+    total = sum(line.total.existing for line in inside)
+    if total == 0 or covered >= total:
+        return ""
+    if covered == 0:
+        return (
+            "never reached; the setup likely fails before the call is made -- "
+            "construct valid inputs/state and invoke it directly"
+        )
+    missing = [
+        f"line {line.line_no} took {line.branches.covered}/{line.branches.existing} outcomes"
+        for line in inside
+        if line.branches.existing > line.branches.covered
+    ]
+    if missing:
+        return (
+            "partially covered: "
+            + ", ".join(missing[:6])
+            + " -- find the input that takes the missing outcome"
+        )
+    uncovered = [line.line_no for line in inside if line.total.existing and not line.total.covered]
+    listed = ", ".join(str(line) for line in uncovered[:10])
+    return f"lines {listed} never executed -- what input reaches them?" if uncovered else ""
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -662,6 +705,18 @@ class ModuleContextTools:
             )
         return report
 
+    @staticmethod
+    def _coverage_entry(
+        annotations: Sequence[Any], name: str, start: int, end: int
+    ) -> tuple[float, str]:
+        """The overview listing line of one callable, with its diagnosis hint."""
+        covered = sum(line.total.covered for line in annotations if start <= line.line_no <= end)
+        total = sum(line.total.existing for line in annotations if start <= line.line_no <= end)
+        ratio = covered / total if total else 0.0
+        text = f"- {name} (lines {start}-{end}): {covered}/{total} statements ({ratio:.0%})"
+        hint = _coverage_hint(annotations, start, end)
+        return ratio, f"{text}\n  Hint: {hint}" if hint else text
+
     def get_coverage_overview(self, offset: int = 0, limit: int | None = None) -> str:
         """Shows per-callable coverage, least covered callables first, one slice.
 
@@ -681,16 +736,10 @@ class ModuleContextTools:
         definitions = self._module_definitions()
         if definitions is None:
             return "get_coverage_overview: the module source is not readable."
-        annotations = report.line_annotations
-        entries: list[tuple[float, str]] = []
-        for name, start, end in definitions:
-            covered = sum(
-                line.total.covered for line in annotations if start <= line.line_no <= end
-            )
-            total = sum(line.total.existing for line in annotations if start <= line.line_no <= end)
-            ratio = covered / total if total else 0.0
-            marker = f"{covered}/{total} statements ({ratio:.0%})"
-            entries.append((ratio, f"- {name} (lines {start}-{end}): {marker}"))
+        entries = [
+            self._coverage_entry(report.line_annotations, name, start, end)
+            for name, start, end in definitions
+        ]
         header = f"# coverage of {report.module}:"
         if report.lines.existing:
             header += f" lines {report.lines.covered}/{report.lines.existing}"
@@ -782,7 +831,11 @@ class ModuleContextTools:
         out = self._annotate_coverage_lines(report, lines, start, end)
         if not out:
             return f"get_function_coverage: no executable line found inside {symbol!r}"
-        return f"# {symbol}, lines {start}-{end} ('NOT' = never executed)\n" + "\n".join(out)
+        hint = _coverage_hint(report.line_annotations, start, end)
+        header = f"# {symbol}, lines {start}-{end} ('NOT' = never executed)"
+        if hint:
+            header += f"\n# Hint: {hint}"
+        return header + "\n" + "\n".join(out)
 
     @staticmethod
     def _annotate_coverage_lines(

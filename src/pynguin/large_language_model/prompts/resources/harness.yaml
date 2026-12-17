@@ -80,7 +80,8 @@ user_message_template: |
   {% endif -%}
   - Its source code is not given: read it through the context tools.
 
-# Cap one turn's output: a small model that starts generating without stopping
-# (measured: 47k tokens in one turn, 600s, killed only by the request timeout)
-# must cost one turn, not the session. 4096 tokens is a generous test suite.
-max_tokens: 4096
+# No per-turn output cap: the 4096 cap throttled the strong models (the LLM arm
+# lets one answer carry 15k characters of tests; a capped harness could never
+# write a multi-test block). A runaway generation costs one turn either way --
+# the request timeout bounds it -- and the stuck-loop breakers end the session.
+max_tokens: null

@@ -50,9 +50,10 @@ def _prompt():
         tool_instructions="",
         search_instructions="",
     )
-    # One turn's output is capped: a runaway generation must cost one turn,
-    # not the session (a request_timeout of 600s otherwise burns the budget).
-    assert prompt.render_request().max_tokens == 4096
+    # One turn's output is uncapped: a strong model writes a whole multi-test
+    # block in one answer; a runaway costs one turn either way (the request
+    # timeout bounds it) and the stuck-loop breakers end the session.
+    assert prompt.render_request().max_tokens is None
     return prompt
 
 

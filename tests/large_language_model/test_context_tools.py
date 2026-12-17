@@ -308,6 +308,59 @@ def test_coverage_overview_lists_least_covered_first(toolkit, coverage_snapshot)
     assert "0/2 statements" in out
 
 
+def test_coverage_overview_carries_diagnosis_hints(toolkit, coverage_snapshot):  # noqa: ARG001
+    # The same hints the LLM arm's iteration prompt shows: a never-reached
+    # callable gets the setup hint, a fully covered one gets none.
+    out = toolkit.get_coverage_overview()
+    assert "never reached; the setup likely fails" in out
+    assert out.count("Hint:") == 1  # only Calc.mul, not add
+
+
+def test_coverage_overview_hints_missing_branch_outcomes(toolkit, fake_module):
+    from pynguin.utils.report import (  # noqa: PLC0415
+        CoverageEntry,
+        CoverageReport,
+        LineAnnotation,
+        record_coverage_report,
+    )
+
+    lines = Path(fake_module.__file__).read_text(encoding="utf-8").splitlines()
+    annotations = []
+    for idx in range(1, len(lines) + 1):
+        existing = 1 if idx in {7, 14, 17, 20, 22} else 0
+        # add() covered; in Calc.mul, line 20 has 1 of 2 branch outcomes taken.
+        branches = CoverageEntry(1, 2) if idx == 20 else CoverageEntry()
+        covered = 1 if idx in {7, 14, 20} else 0
+        annotations.append(
+            LineAnnotation(
+                idx,
+                CoverageEntry(covered, existing),
+                branches,
+                CoverageEntry(),
+                CoverageEntry(covered, existing),
+            )
+        )
+    record_coverage_report(
+        CoverageReport(
+            module=fake_module.__name__,
+            source=lines,
+            branches=CoverageEntry(1, 2),
+            branchless_code_objects=CoverageEntry(),
+            lines=CoverageEntry(3, 4),
+            line_annotations=annotations,
+        )
+    )
+    out = toolkit.get_coverage_overview()
+    assert "partially covered: line 20 took 1/2 outcomes" in out
+    assert "find the input that takes the missing outcome" in out
+
+
+def test_function_coverage_carries_the_hint(toolkit, coverage_snapshot):  # noqa: ARG001
+    out = toolkit.get_function_coverage("Calc.mul")
+    assert "Hint: never reached" in out
+    assert "Hint" not in toolkit.get_function_coverage("add")
+
+
 def test_coverage_overview_pages_with_offset(toolkit, coverage_snapshot):  # noqa: ARG001
     # The fake module has 2 callables, so its listing is complete...
     first = toolkit.get_coverage_overview()

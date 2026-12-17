@@ -23,8 +23,6 @@ class HarnessPrompt(Prompt):
 
     _resource_name = "harness"
 
-    supports_context_tools = True
-
     def __init__(
         self,
         module_name: str,

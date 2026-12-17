@@ -9,14 +9,16 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 import pynguin.configuration as config
 import pynguin.utils.statistics.stats as stat
-from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm, _GoalsManager
+from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm, GoalsManager
 from pynguin.ga.algorithms.llmonlyalgorithm import LLMOnlyAlgorithm
-from pynguin.ga.algorithms.llmosalgorithm import describe_failing_tests, search_deadline
+from pynguin.ga.algorithms.llmosalgorithm import describe_failing_tests
 from pynguin.ga.algorithms.mosaalgorithm import MOSAAlgorithm
+from pynguin.ga.stoppingcondition import MaxSearchTimeStoppingCondition, StoppingCondition
 from pynguin.ga.testcasechromosome import TestCaseChromosome
 from pynguin.large_language_model.llmagent import (
     get_context_tool_instructions,
@@ -39,6 +41,8 @@ from pynguin.utils.report import get_coverage_report, record_coverage_report
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     import pynguin.ga.testsuitechromosome as tsc
     from pynguin.ga.algorithms.abstractmosaalgorithm import AbstractMOSAAlgorithm
     from pynguin.ga.algorithms.archive import CoverageArchive
@@ -52,6 +56,24 @@ _logger = logging.getLogger(__name__)
 # tests.  MIO and the suite-level algorithms need machinery the harness does not
 # share, so they are not offered.
 _HARNESS_SEARCHES = (config.Algorithm.MOSA, config.Algorithm.DYNAMOSA)
+
+
+def search_deadline(stopping_conditions: Iterable[StoppingCondition]) -> float | None:
+    """The ``time.monotonic`` point the search time budget runs out at.
+
+    Args:
+        stopping_conditions: The stopping conditions of the search.
+
+    Returns:
+        The deadline of the maximum search time, or *None* when no such stopping
+        condition is configured.
+    """
+    for stopping_condition in stopping_conditions:
+        if isinstance(stopping_condition, MaxSearchTimeStoppingCondition):
+            return (
+                time.monotonic() + stopping_condition.limit() - stopping_condition.current_value()
+            )
+    return None
 
 
 def _harness_tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -107,7 +129,7 @@ class _EmbeddedDynaMOSA(_EmbeddedSearchMixin, DynaMOSAAlgorithm):
     def bootstrap(self) -> None:
         """Seeds the population and sets up the dynamic goal selection."""
         super().bootstrap()
-        self._goals_manager = _GoalsManager(
+        self._goals_manager = GoalsManager(
             self._test_case_fitness_functions,
             self._archive,
             self._executor.subject_properties,

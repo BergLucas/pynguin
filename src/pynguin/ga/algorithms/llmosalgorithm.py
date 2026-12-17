@@ -97,12 +97,7 @@ from pynguin.utils.exceptions import ConstructionFailedException
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
 )
-from pynguin.utils.report import (
-    CoverageReport,
-    LineAnnotation,
-    get_coverage_report,
-    record_coverage_report,
-)
+from pynguin.utils.report import CoverageReport, LineAnnotation, get_coverage_report
 
 _MAX_REPORTED_FAILURES = 5
 # How many archive tests a prompt for uncovered code shows as examples.
@@ -212,24 +207,6 @@ def enough_budget_for_llm(stopping_conditions: Iterable[StoppingCondition]) -> b
             remaining = stopping_condition.limit() - stopping_condition.current_value()
             return remaining >= min_budget
     return True
-
-
-def search_deadline(stopping_conditions: Iterable[StoppingCondition]) -> float | None:
-    """The ``time.monotonic`` point the search time budget runs out at.
-
-    Args:
-        stopping_conditions: The stopping conditions of the search.
-
-    Returns:
-        The deadline of the maximum search time, or *None* when no such stopping
-        condition is configured.
-    """
-    for stopping_condition in stopping_conditions:
-        if isinstance(stopping_condition, MaxSearchTimeStoppingCondition):
-            return (
-                time.monotonic() + stopping_condition.limit() - stopping_condition.current_value()
-            )
-    return None
 
 
 @dataclasses.dataclass
@@ -1270,7 +1247,6 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self._llm_accounting.search_started()
         self.before_search_start()
-        self.model.set_search_deadline(search_deadline(getattr(self, "_stopping_conditions", ())))
         self._number_of_goals = len(self._test_case_fitness_functions)
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
 
@@ -1776,8 +1752,6 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             self.executor.subject_properties,
             set(config.configuration.search_algorithm.coverage_metrics),
         )
-        # The snapshot the coverage context tools answer from.
-        record_coverage_report(coverage_report)
         line_annotations: list[LineAnnotation] = coverage_report.line_annotations
 
         candidates = (gao for gao in self._target_callables() if gao not in exclude)

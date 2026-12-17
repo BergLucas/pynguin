@@ -254,7 +254,7 @@ def test_goals_manager_mixed_coverage(dynamosa_subject_properties_all):
     )
     archive = MagicMock()
     archive.covered_goals = set()
-    gm = dyna._GoalsManager(all_ffs, archive, dynamosa_subject_properties_all)
+    gm = dyna.GoalsManager(all_ffs, archive, dynamosa_subject_properties_all)
 
     # Current goals should initially be root goals
     assert len(gm.current_goals) == 4
@@ -406,7 +406,7 @@ def _loop_ready_algorithm(
     monkeypatch, calls: list[str], generations: int
 ) -> dyna.DynaMOSAAlgorithm:
     monkeypatch.setattr(config.configuration.local_search, "local_search", True)
-    monkeypatch.setattr(dyna, "_GoalsManager", MagicMock())
+    monkeypatch.setattr(dyna, "GoalsManager", MagicMock())
     algorithm = dyna.DynaMOSAAlgorithm()
     algorithm._test_case_fitness_functions = OrderedSet()
     algorithm._archive = MagicMock()

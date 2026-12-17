@@ -696,7 +696,7 @@ class OpenAIClient(LLMClient):
         """
         await asyncio.sleep(seconds)
 
-    def send(  # noqa: C901
+    def send(
         self,
         request: RenderedRequest,
         timeout: float | None = None,
@@ -743,7 +743,7 @@ class OpenAIClient(LLMClient):
             return_message=True,
         )
 
-    def _send_impl(  # noqa: C901
+    def _send_impl(  # noqa: C901, PLR0914, PLR0915
         self,
         request: RenderedRequest,
         *,
@@ -875,7 +875,7 @@ class OpenAIClient(LLMClient):
 
         return None
 
-    async def send_async(
+    async def send_async(  # noqa: C901, PLR0914, PLR0915
         self,
         request: RenderedRequest,
         timeout: float | None = None,

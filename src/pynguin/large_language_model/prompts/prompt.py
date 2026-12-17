@@ -48,11 +48,6 @@ class Prompt(abc.ABC):
 
     _resource_name: str | None = None
 
-    supports_context_tools = False
-    """Whether the query of this prompt may use the context tools
-    (``large_language_model.context_tools``); the LLM agent checks this before
-    attaching them to the request."""
-
     def __init__(self) -> None:
         """Initializes the prompt by loading its YAML configuration."""
         defaults = load_yaml_config("defaults")

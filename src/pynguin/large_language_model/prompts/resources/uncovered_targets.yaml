@@ -61,18 +61,10 @@ user_message_template: |
 
   ### Module under test
   - Module path: `{{ module_path }}`
-  {% if tool_mode -%}
-  - Current coverage of the suite, per callable (least covered page):
-  ```
-  {{ module_code }}
-  ```
-  {{ tool_instructions }}
-  {% else -%}
   - Module source code:
   ```python
   {{ module_code }}
   ```
-  {% endif -%}
 
   ### Output
   Return only the new tests as a single ```python code block.

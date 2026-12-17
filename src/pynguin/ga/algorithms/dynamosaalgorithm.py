@@ -93,7 +93,7 @@ class DynaMOSAAlgorithm(AbstractMOSAAlgorithm):
 
     def __init__(self) -> None:  # noqa: D107
         super().__init__()
-        self._goals_manager: _GoalsManager
+        self._goals_manager: GoalsManager
         self._generation_extensions: list[GenerationExtension] = []
         # Speciation: the assigner exists if species are tracked; the options exist
         # if species also drive selection.
@@ -194,7 +194,7 @@ class DynaMOSAAlgorithm(AbstractMOSAAlgorithm):
 
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self.before_search_start()
-        self._goals_manager = _GoalsManager(
+        self._goals_manager = GoalsManager(
             self._test_case_fitness_functions,
             self._archive,
             self.executor.subject_properties,
@@ -459,7 +459,7 @@ class DynaMOSAAlgorithm(AbstractMOSAAlgorithm):
         self._goals_manager.update(test_suite.test_case_chromosomes)
 
 
-class _GoalsManager:
+class GoalsManager:
     """Manages goals and provides dynamically selected ones for the generation."""
 
     _logger = logging.getLogger(__name__)
@@ -470,6 +470,13 @@ class _GoalsManager:
         archive: CoverageArchive,
         subject_properties: SubjectProperties,
     ) -> None:
+        """Creates the manager and its initial goal set.
+
+        Args:
+            fitness_functions: All goals of the subject.
+            archive: The archive the covered goals are read from.
+            subject_properties: The instrumentation metadata of the subject.
+        """
         self._archive = archive
         self._graph = _ControlDependencyGraph(fitness_functions, subject_properties)
         self._current_goals: OrderedSet[ff.TestCaseFitnessFunction] = self._graph.root_goals

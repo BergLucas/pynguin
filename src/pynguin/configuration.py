@@ -1414,43 +1414,22 @@ class LLMConfiguration:
     from the imported module are sent instead."""
 
     context_tools: list[ContextTool] = dataclasses.field(default_factory=list)
-    """The context-retrieval tools the LLM may call while generating tests (empty
-    disables them).  Instead of putting the whole module into the prompt, the model
-    can pull what it needs: ``OUTLINE`` (symbol summary with line numbers), ``API``
-    (public call signatures), ``DOCSTRING`` (docstrings of symbols) and ``SOURCE``
-    (ranged reads of the source).  The tools serve what Pynguin already has in
-    memory (the imported module); source files are read from disk at most once per
-    run and cached.  Requires an OpenAI-compatible endpoint that supports
-    tool calling, e.g. Ollama.  See ``minimal_context_prompt``."""
+    """The context-retrieval tools the LLM may call in the ``LLM_HARNESS`` conversation
+    (empty disables them).  Instead of putting the whole module into the prompt, the
+    model can pull what it needs: ``OUTLINE`` (symbol summary with line numbers),
+    ``API`` (public call signatures), ``DOCSTRING`` (docstrings of symbols),
+    ``SOURCE`` (ranged reads of the source) and ``COVERAGE`` (the coverage of the
+    current suite per callable).  The tools serve what Pynguin already has in memory
+    (the imported module); source files are read from disk at most once per run and
+    cached.  Requires an OpenAI-compatible endpoint that supports tool calling,
+    e.g. Ollama."""
 
     context_tools_max_calls: int = 10
-    """The maximum number of tool calls a single generation query may make.  Once
-    the budget is spent, the tools are withdrawn from the conversation and the model
-    must write its tests with the context it already retrieved.  Set to <= 0 to let
-    the model decide (bounded by ``context_tools_max_turns``)."""
-
-    context_tools_max_turns: int = 25
-    """The maximum number of assistant turns of one tool-calling exchange, counting
-    the final answer.  Bounds the loop independently of the tool-call budget."""
-
-    minimal_context_prompt: bool = False
-    """Whether the module-level generation prompt sends the module's code.  With
-    ``False`` (default) the prompt embeds the module context as usual (see
-    ``context_representation``).  With ``True`` the prompt is minimal: it names the
-    module and its importable path only, and tells the model to retrieve what it
-    needs through the context tools (``context_tools``).  A model that needs no
-    extra context gets a small prompt; one that does pulls precisely what it wants.
-    Has no effect when no context tools are enabled."""
-
-    coverage_context: bool = False
-    """Whether the minimal-context prompt and the follow-up prompts seed the model
-    with the current coverage (module totals and the least-covered callables,
-    ``tools.COVERAGE_PAGE`` per page, from the search's latest snapshot), so the
-    model sees where the gaps are and chooses what to test and read next.  Requires
-    ``COVERAGE`` in ``context_tools``: the model reads a callable with
-    ``get_function_coverage``, resolves names with ``find_symbol`` and pages the
-    overview with ``skip``; without the snapshot the prompts simply carry no
-    coverage section."""
+    """The maximum number of context-tool calls the ``LLM_HARNESS`` conversation may
+    make.  Once the budget is spent, the context tools are withdrawn from the
+    conversation and the model works with what it already retrieved (the harness
+    tools ``submit_tests``, ``run_search`` and ``finish`` stay available).  Set to
+    <= 0 to let the model decide (bounded by ``harness_max_turns``)."""
 
     harness_search: Algorithm | None = None
     """The search tool of the ``LLM_HARNESS`` algorithm.  ``None`` (default) does not

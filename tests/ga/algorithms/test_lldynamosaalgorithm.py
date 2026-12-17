@@ -300,7 +300,7 @@ def test_generate_tests_with_llm_on_stall(mock_config, lldynamosa_algorithm):
     lldynamosa_algorithm.model = MagicMock()
     lldynamosa_algorithm.model.llm_calls_counter = 0
 
-    with patch("pynguin.ga.algorithms.lldynamosaalgorithm._GoalsManager") as mock_goals_manager_cls:
+    with patch("pynguin.ga.algorithms.lldynamosaalgorithm.GoalsManager") as mock_goals_manager_cls:
         mock_goals_manager_cls.return_value = lldynamosa_algorithm._goals_manager
 
         def custom_evolve():

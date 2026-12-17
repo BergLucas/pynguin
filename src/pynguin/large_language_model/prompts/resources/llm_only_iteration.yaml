@@ -90,20 +90,10 @@ user_message_template: |
 
   ### Module under test
   - Module path: `{{ module_path }}`
-  {% if tool_mode -%}
-  - Current coverage of the suite, per callable (least covered page; the outline of
-    the module is in the first message of this conversation):
-  ```
-  {{ module_code }}
-  ```
-  Choose yourself where to spend the tests: a callable of the page, read it with
-  `get_function_coverage`, or the whole module with `read_module`.
-  {% else -%}
   - Module source code:
   ```python
   {{ module_code }}
   ```
-  {% endif -%}
 
   ### Output
   Return only the new tests as a single ```python code block.

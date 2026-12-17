@@ -54,28 +54,6 @@ def test_prompt_lists_targets_and_coverage():
     assert "### Existing tests" not in text
 
 
-def test_tool_mode_prompt_shows_coverage_page_without_capping():
-    config.configuration.module_name = "pkg.shapes"
-    function = _function()
-    prompt = LLMOnlyIterationPrompt(
-        [function],
-        "# coverage of pkg.shapes: lines 1/2",
-        "pkg/shapes.py",
-        coverage_summary="After 1 round, 1 tests cover 2 of 5 goals (40%).",
-        tool_mode=True,
-    )
-    request = prompt.render_request()
-    text = request.messages[-1]["content"]
-    # The model chooses what to work on: no single-target order, no answer cap.
-    assert "Choose yourself where to spend the tests" in text
-    assert "ONE CALLABLE" not in text
-    assert "AT MOST" not in text
-    assert request.max_tokens is None
-    # The module section is the coverage page, not the fenced source.
-    assert "# coverage of pkg.shapes: lines 1/2" in text
-    assert "Module source code" not in text
-
-
 def test_prompt_shows_failures_and_existing_tests():
     text = _render(
         failures="1 of your tests did not run cleanly:", existing_tests=["def test_0(): ..."]

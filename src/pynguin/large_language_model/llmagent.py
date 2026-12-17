@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import dataclasses
 import datetime
@@ -43,9 +42,6 @@ from pynguin.large_language_model.prompts.assertiongenerationprompt import (
 )
 from pynguin.large_language_model.prompts.constantpoolprompt import ConstantPoolPrompt
 from pynguin.large_language_model.prompts.localsearchprompt import LocalSearchPrompt
-from pynguin.large_language_model.prompts.minimaltestgenerationprompt import (
-    MinimalTestGenerationPrompt,
-)
 from pynguin.large_language_model.prompts.objectpoolprompt import ObjectPoolPrompt
 from pynguin.large_language_model.prompts.testcasegenerationprompt import (
     TestCaseGenerationPrompt,
@@ -94,8 +90,8 @@ _logger = logging.getLogger(__name__)
 # and may report concurrently, so their contributions to the shared totals are serialised.
 _STATS_LOCK = threading.Lock()
 
-# How often the tool loop re-asks, once without tools, a model that ended its
-# tool-calling exchange by announcing its answer without emitting any code.
+# How often the harness conversation re-asks a model that answered without calling
+# any tool instead of submitting its tests.
 _MAX_EMPTY_ANSWER_NUDGES = 2
 
 
@@ -430,13 +426,6 @@ def _uncovered_targets_prompt(
 
     Shared by the synchronous and asynchronous queries, so both send the same prompt.
 
-    With ``minimal_context_prompt`` and enabled context tools, the prompt carries the
-    coverage overview instead of the module source and its query runs with the tools
-    attached (``LLMAgent._context_tools_for`` reads ``supports_context_tools``): the
-    model reads a target's uncovered lines with ``get_function_coverage`` rather than
-    being shown the whole module. Without a coverage snapshot yet (the query came
-    before the first report was recorded), it falls back to the module context.
-
     Args:
         gao_coverage_map: Maps callable objects to coverage percentages.
         diagnostics: Optional per-callable diagnosis: uncovered goals and hints on why
@@ -445,24 +434,14 @@ def _uncovered_targets_prompt(
     Returns:
         The prompt for the uncovered targets.
     """
-    llm_config = config.configuration.large_language_model
-    tool_mode = llm_config.minimal_context_prompt and context_tools_enabled()
-    module_code = ""
-    if tool_mode:
-        module_code = seed_coverage_context()
-        tool_mode = bool(module_code)
-    if not module_code:
-        module_code = get_module_context(_target_names(gao_coverage_map))
     return UncoveredTargetsPrompt(
         list(gao_coverage_map.keys()),
-        module_code,
+        get_module_context(_target_names(gao_coverage_map)),
         get_importable_module_path(),
         diagnostics=diagnostics,
         visibility_instructions=get_visibility_instructions(),
-        tests_per_query=llm_config.tests_per_query,
+        tests_per_query=config.configuration.large_language_model.tests_per_query,
         module_alias=get_module_alias(config.configuration.module_name),
-        tool_mode=tool_mode,
-        tool_instructions=get_context_tool_instructions() if tool_mode else "",
     )
 
 
@@ -665,7 +644,7 @@ def seed_module_context() -> str:
 
     It reuses the context tools on the module under test: the outline (every
     definition with signature and line number) and the public API, both served
-    from memory.  With the coverage tool enabled it also carries the current
+    from memory.  With the ``COVERAGE`` context tool it also carries the current
     coverage per callable (least covered first), so the model starts on the
     biggest gap instead of spending tool calls to find it.
 
@@ -674,27 +653,11 @@ def seed_module_context() -> str:
     """
     toolkit = ModuleContextTools.for_module_under_test()
     parts = [part for part in (toolkit.get_module_outline(), toolkit.get_api_signatures()) if part]
-    if config.configuration.large_language_model.coverage_context:
-        coverage = seed_coverage_context()
-        if coverage:
+    if config.ContextTool.COVERAGE in config.configuration.large_language_model.context_tools:
+        coverage = toolkit.get_coverage_overview()
+        if not coverage.startswith(("No test", "get_coverage_overview:")):
             parts.append(coverage)
     return "\n\n".join(parts)
-
-
-def seed_coverage_context() -> str:
-    """The current coverage overview alone: totals and the least-covered page.
-
-    The follow-up prompts show the targeted callables themselves, so they repeat
-    only this compact section (the outline and API live in the conversation's
-    first message); the model pages and drills in through the tools.
-
-    Returns:
-        The coverage overview, or an empty string when there is none yet.
-    """
-    coverage = ModuleContextTools.for_module_under_test().get_coverage_overview()
-    if coverage.startswith(("No test", "get_coverage_overview:")):
-        return ""
-    return coverage
 
 
 def _tool_message(call_id: str, content: str) -> dict:
@@ -876,123 +839,6 @@ class LLMAgent:  # noqa: PLR0904
         write_record(record)
         return response
 
-    def _context_tools_for(self, prompt: Prompt) -> ModuleContextTools | None:
-        """Builds the context-tool toolkit a prompt's query may use.
-
-        Args:
-            prompt: The prompt about to be queried.
-
-        Returns:
-            The toolkit, or None when no context tools are configured, the prompt
-            does not support them, or the module under test is not in memory.
-        """
-        if not config.configuration.large_language_model.context_tools:
-            return None
-        if not getattr(prompt, "supports_context_tools", False):
-            return None
-        toolkit = ModuleContextTools.for_module_under_test()
-        return toolkit if toolkit.available else None
-
-    def _run_tool_loop(
-        self,
-        request: RenderedRequest,
-        toolkit: ModuleContextTools,
-        usage: CallUsage,
-    ) -> tuple[str | None, list[dict]]:
-        """Runs a tool-calling exchange for one logical LLM call.
-
-        The model answers with tool calls; each call is served from what Pynguin has
-        in memory (see :mod:`pynguin.large_language_model.tools`) and the result is
-        fed back, until the model answers with its test suite.  Repeated calls are
-        served like any other, simply paid out of the call budget.  After
-        ``context_tools_max_calls`` tool calls, the tools are withdrawn: further
-        calls are refused and the model must write its tests with the context it
-        already retrieved.  The exchange is bounded by ``context_tools_max_turns``.
-
-        Args:
-            request: The rendered request to send (without tools).
-            toolkit: Serves the tool calls.
-            usage: The per-call usage the client fills in.
-
-        Returns:
-            The final text response (None if the exchange failed) and a log of the
-            tool calls for the trace.
-        """
-        llm_config = config.configuration.large_language_model
-        max_calls = llm_config.context_tools_max_calls
-        max_turns = max(2, llm_config.context_tools_max_turns)
-        messages: list[dict[str, Any]] = [dict(message) for message in request.messages]
-        schemas = toolkit.schemas()
-        log: list[dict] = []
-        content: str | None = None
-        nudges = 0
-
-        for _turn in range(max_turns):
-            turn_request = dataclasses.replace(request, tools=schemas or None)
-            message = self._client.send_turn(turn_request, messages, usage=usage)
-            if message is None:
-                return (content, log) if content else (None, log)
-            calls = serialize_tool_calls(message)
-            content = message.content or content
-            if not calls:
-                if not content or "```" not in content:
-                    # Small models sometimes only announce their answer ("Now I
-                    # will write...") without emitting code: ask again, without
-                    # tools, so the turn ends with the test suite itself.
-                    if nudges >= _MAX_EMPTY_ANSWER_NUDGES:
-                        return content, log
-                    nudges += 1
-                    schemas = []
-                    messages.extend([
-                        {"role": "assistant", "content": content or ""},
-                        {
-                            "role": "user",
-                            "content": (
-                                "Write the test suite now, entirely inside a "
-                                "single ```python code block."
-                            ),
-                        },
-                    ])
-                    continue
-                return content, log
-            messages.append({
-                "role": "assistant",
-                "content": message.content or "",
-                "tool_calls": calls,
-            })
-            for call in calls:
-                arguments = call["function"]["arguments"]
-                name = call["function"]["name"]
-                if max_calls > 0 and len(log) >= max_calls:
-                    # Budget spent: withdraw the tools and let the model answer.
-                    schemas = []
-                    result = (
-                        f"Tool budget exhausted after {max_calls} calls: write the "
-                        "test suite now with what you already read."
-                    )
-                else:
-                    # Repeated calls are allowed: the model pays for them out of
-                    # its ``context_tools_max_calls`` budget, nothing else.
-                    try:
-                        parsed = json.loads(arguments or "{}")
-                    except json.JSONDecodeError:
-                        parsed = None
-                    result = toolkit.call(name, parsed)
-                log.append({
-                    "name": name,
-                    "arguments": arguments,
-                    "result_chars": len(result),
-                })
-                _logger.debug("Context tool %s(%s) -> %d chars", name, arguments, len(result))
-                messages.append(_tool_message(call["id"], result))
-            count(RuntimeVariable.LLMContextToolCalls, len(calls))
-
-        _logger.warning(
-            "Context-tool exchange reached its %d-turn bound without a final answer.",
-            max_turns,
-        )
-        return content, log
-
     def run_harness(
         self,
         request: RenderedRequest,
@@ -1005,11 +851,10 @@ class LLMAgent:  # noqa: PLR0904
     ) -> tuple[str | None, bool]:
         """Runs the persistent tool-calling conversation of the LLM harness.
 
-        Unlike :meth:`_run_tool_loop`, which serves one logical query and ends when
-        the model answers, this loop never ends the conversation on a plain answer:
-        the model drives the whole session through tool calls (``submit_tests``,
-        ``run_search``, ``finish``, see ``llmharnessalgorithm``), and the context
-        tools and the harness tools stay attached the whole time.  The conversation
+        The conversation never ends on a plain answer: the model drives the whole
+        session through tool calls (``submit_tests``, ``run_search``, ``finish``, see
+        ``llmharnessalgorithm``), and the context tools and the harness tools stay
+        attached the whole time.  The conversation
         grows by one assistant turn and its tool results per round, so the endpoint
         can reuse its KV cache across turns; it ends when the model calls
         ``finish``, when it produced no tool call twice in a row after a nudge, or
@@ -1202,9 +1047,7 @@ class LLMAgent:  # noqa: PLR0904
         prompt_text = request.messages[-1]["content"]
         self._llm_logical_queries += 1
 
-        toolkit = self._context_tools_for(prompt)
-
-        if toolkit is None and config.configuration.large_language_model.enable_response_caching:
+        if config.configuration.large_language_model.enable_response_caching:
             cached_response = self.cache.get(request)
             if cached_response is not None:
                 self._llm_cache_hits += 1
@@ -1219,11 +1062,7 @@ class LLMAgent:  # noqa: PLR0904
         response_text: str | None = None
 
         try:
-            if toolkit is not None:
-                response_text, tool_log = self._run_tool_loop(request, toolkit, usage)
-                record.tool_calls = tool_log
-            else:
-                response_text = self._client.send(request, usage=usage)
+            response_text = self._client.send(request, usage=usage)
 
             if response_text:
                 save_prompt_info_to_file(prompt_text, response_text)
@@ -1266,9 +1105,7 @@ class LLMAgent:  # noqa: PLR0904
         prompt_text = request.messages[-1]["content"]
         self._llm_logical_queries += 1
 
-        toolkit = self._context_tools_for(prompt)
-
-        if toolkit is None and config.configuration.large_language_model.enable_response_caching:
+        if config.configuration.large_language_model.enable_response_caching:
             cached_response = self.cache.get(request)
             if cached_response is not None:
                 self._llm_cache_hits += 1
@@ -1284,16 +1121,7 @@ class LLMAgent:  # noqa: PLR0904
         response_text: str | None = None
 
         try:
-            if toolkit is not None:
-                # The tool-calling turn is synchronous; run it off the event loop so
-                # the search is not blocked while the model thinks.
-                loop = asyncio.get_running_loop()
-                response_text, tool_log = await loop.run_in_executor(
-                    None, self._run_tool_loop, request, toolkit, usage
-                )
-                record.tool_calls = tool_log
-            else:
-                response_text = await self._client.send_async(request, usage=usage)
+            response_text = await self._client.send_async(request, usage=usage)
 
             if response_text:
                 save_prompt_info_to_file(prompt_text, response_text)
@@ -1434,29 +1262,14 @@ class LLMAgent:  # noqa: PLR0904
         return self.query(self.build_test_generation_prompt(), purpose=CallPurpose.INITIAL.value)
 
     @staticmethod
-    def build_test_generation_prompt() -> Prompt:
+    def build_test_generation_prompt() -> TestCaseGenerationPrompt:
         """Builds the prompt asking for tests for the whole module under test.
-
-        With ``large_language_model.minimal_context_prompt`` and enabled context
-        tools, the prompt seeds the model with the module's outline and public API
-        (not its bodies) and lets it pull the rest -- source bodies, docstrings,
-        other project modules -- through the tools (see
-        :mod:`pynguin.large_language_model.tools`).
 
         Returns:
             The prompt.
         """
-        llm_config = config.configuration.large_language_model
-        module_path = get_module_path()
-        if llm_config.minimal_context_prompt and context_tools_enabled():
-            return MinimalTestGenerationPrompt(
-                config.configuration.module_name,
-                get_importable_module_path(module_path),
-                get_context_tool_instructions(),
-                seed_module_context(),
-                visibility_instructions=get_visibility_instructions(),
-            )
         module_code = get_module_context()
+        module_path = get_module_path()
 
         dependencies = ""
         usage_examples = ""

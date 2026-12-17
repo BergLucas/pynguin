@@ -9,9 +9,8 @@
 import time
 from unittest.mock import MagicMock
 
-import pytest
-
 import openai
+import pytest
 
 import pynguin.configuration as config
 from pynguin.large_language_model.client import OpenAIClient
@@ -54,9 +53,7 @@ def _request() -> RenderedRequest:
 def test_without_deadline_the_configured_timeout_is_sent(monkeypatch):
     client = _make_client(monkeypatch)
     assert client.send(_request()) is not None
-    assert client._client.chat.completions.create.call_args.kwargs["timeout"] == pytest.approx(
-        30.0
-    )
+    assert client._client.chat.completions.create.call_args.kwargs["timeout"] == pytest.approx(30.0)
 
 
 def test_the_attempt_timeout_is_clamped_to_the_time_left(monkeypatch):

@@ -14,13 +14,8 @@ import logging
 from typing import TYPE_CHECKING
 
 import pynguin.utils.statistics.stats as stat
-from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm, _GoalsManager
-from pynguin.ga.algorithms.llmosalgorithm import (
-    LLMOSAAlgorithm,
-    _StallTracker,
-    _timed,
-    search_deadline,
-)
+from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm, GoalsManager
+from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, _StallTracker, _timed
 from pynguin.ga.algorithms.logosalgorithm import (
     create_logos_assembler,
     logos_module_path,
@@ -46,12 +41,7 @@ import pynguin.configuration as config
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
 )
-from pynguin.utils.report import (
-    CoverageReport,
-    LineAnnotation,
-    get_coverage_report,
-    record_coverage_report,
-)
+from pynguin.utils.report import CoverageReport, LineAnnotation, get_coverage_report
 
 
 class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
@@ -257,8 +247,7 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self._llm_accounting.search_started()
         self.before_search_start()
-        self.model.set_search_deadline(search_deadline(getattr(self, "_stopping_conditions", ())))
-        self._goals_manager = _GoalsManager(
+        self._goals_manager = GoalsManager(
             self._test_case_fitness_functions,
             self._archive,
             self.executor.subject_properties,
@@ -400,8 +389,6 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
             self.executor.subject_properties,
             set(config.configuration.search_algorithm.coverage_metrics),
         )
-        # The snapshot the coverage context tools answer from.
-        record_coverage_report(coverage_report)
         line_annotations: list[LineAnnotation] = coverage_report.line_annotations
 
         eligible = (gao for gao in self._eligible_gaos_for_targeting() if gao not in exclude)

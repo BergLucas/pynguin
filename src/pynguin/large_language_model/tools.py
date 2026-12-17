@@ -443,10 +443,8 @@ class ModuleContextTools:
             self._outline_node(node, out)
         header = f"# outline of {target.__name__} ({len(lines)} lines"
         if len(lines) <= FULL_READ_MAX_LINES:
-            if (
-                target is self._module
-                and config.configuration.large_language_model.coverage_context
-            ):
+            enabled = config.configuration.large_language_model.context_tools
+            if target is self._module and config.ContextTool.COVERAGE in enabled:
                 # The small-context workflow: bodies come from the coverage tool.
                 header += ", read a callable's body with get_function_coverage"
             else:
@@ -727,9 +725,11 @@ class ModuleContextTools:
         if isinstance(report, str):
             return "get_function_coverage: " + report.removeprefix("get_coverage_overview: ")
         target = self._module
+        if target is None:
+            return "get_function_coverage: the module under test is not in memory"
         if not isinstance(symbol, str) or not _SYMBOL_RE.fullmatch(symbol):
             return "get_function_coverage: invalid symbol name"
-        obj = self._resolve_symbol(target, symbol) if target is not None else None
+        obj = self._resolve_symbol(target, symbol)
         if obj is None:
             return f"get_function_coverage: {symbol!r} not found in the module under test"
         try:
@@ -740,6 +740,21 @@ class ModuleContextTools:
         lines = self._source_lines(target)
         if lines is None:
             return f"get_function_coverage: no source file for {target.__name__}"
+        out = self._annotate_coverage_lines(report, lines, start, end)
+        if not out:
+            return f"get_function_coverage: no executable line found inside {symbol!r}"
+        return f"# {symbol}, lines {start}-{end} ('NOT' = never executed)\n" + "\n".join(out)
+
+    @staticmethod
+    def _annotate_coverage_lines(
+        report: CoverageReport, lines: list[str], start: int, end: int
+    ) -> list[str]:
+        """Build the annotated source lines for a coverage report.
+
+        One entry per executable line in ``start..end`` (1-based): the source with
+        a NOT marker when the line never ran, plus the branch-outcome counts when
+        the line has branches.
+        """
         by_line = {annotation.line_no: annotation for annotation in report.line_annotations}
         out = []
         for number in range(start, min(end, len(lines)) + 1):
@@ -752,9 +767,7 @@ class ModuleContextTools:
                 branches = annotation.branches
                 extra = f"  <- {branches.covered}/{branches.existing} branch outcomes"
             out.append(f"{number:4d} |{mark}{lines[number - 1][:MAX_LINE_LEN]}{extra}")
-        if not out:
-            return f"get_function_coverage: no executable line found inside {symbol!r}"
-        return f"# {symbol}, lines {start}-{end} ('NOT' = never executed)\n" + "\n".join(out)
+        return out
 
     def find_symbol(self, name: str) -> str:
         """Lists every callable named ``name`` among the accessible project modules.

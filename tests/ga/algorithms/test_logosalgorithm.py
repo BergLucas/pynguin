@@ -265,7 +265,7 @@ def goal_activation_algorithm(
                 ff.TestSuiteBranchCoverageFunction(executor)
             ])
             algorithm._archive = CoverageArchive(OrderedSet())
-            manager = dyna._GoalsManager(goals, algorithm._archive, subject_properties)
+            manager = dyna.GoalsManager(goals, algorithm._archive, subject_properties)
             algorithm._goals_manager = manager
             test_case = TestCase()
             test_case.add_statement(Statement(cst.parse_statement(f"import {module_name}\n")))

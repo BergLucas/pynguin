@@ -18,17 +18,11 @@ import libcst as cst
 import pynguin.configuration as config
 import pynguin.testcase.testcase as tc
 import pynguin.utils.statistics.stats as stat
-from pynguin.ga.algorithms.llmosalgorithm import (
-    LLMOSAAlgorithm,
-    describe_failing_tests,
-    search_deadline,
-)
+from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, describe_failing_tests
 from pynguin.large_language_model.llmagent import (
-    context_tools_enabled,
     get_importable_module_path,
     get_module_context,
     get_visibility_instructions,
-    seed_coverage_context,
     target_name,
 )
 from pynguin.large_language_model.parsing.deserializer import outermost_calls
@@ -126,9 +120,7 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
     * ``ITERATIVE`` starts the same way, then re-queries with the uncovered callables
       and their uncovered goals and problem cards, the coverage so far, the failures of
       the last round and a few existing tests, until the budget is used up or all goals
-      are covered.  With ``large_language_model.coverage_context`` the follow-up
-      prompts carry the compact coverage page instead of the module source, and the
-      context tools (when enabled) let the model choose what to read next.
+      are covered.
 
     The LLM-authored assertions are kept. Every round is one search iteration, so it
     adds a point to the coverage timeline.
@@ -151,7 +143,6 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
 
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self.before_search_start()
-        self.model.set_search_deadline(search_deadline(getattr(self, "_stopping_conditions", ())))
         self._number_of_goals = len(self._test_case_fitness_functions)
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
         self._reset_llm_statistics()
@@ -263,29 +254,18 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
         """
         cards = [card for diagnosis in diagnostics.values() for card in diagnosis.cards]
         self._problem_cards.mark_published(cards)
-        llm_config = config.configuration.large_language_model
-        # coverage_context: the module section is the compact coverage page and the
-        # tools are attached; which callable to work on, or whether to read the
-        # module instead, the model decides from the page it is shown.
-        coverage_page = llm_config.coverage_context
         targets = list(targets_map)
         names = [target_name(gao) for gao in targets]
-        # Tool mode keeps the prompt small: the targets section already names the
-        # callables, so the module section is only the compact coverage page; the
-        # model pulls the rest through the tools.
-        tool_mode = coverage_page and llm_config.minimal_context_prompt and context_tools_enabled()
-        module_code = seed_coverage_context() if tool_mode else get_module_context(names)
         prompt = LLMOnlyIterationPrompt(
             targets,
-            module_code,
+            get_module_context(names),
             get_importable_module_path(),
             coverage_summary=self._coverage_summary(),
             failures=self._failure_summary(),
             existing_tests=self._example_tests(targets),
-            diagnostics={gao: diagnostics[gao] for gao in targets if gao in diagnostics},
+            diagnostics=diagnostics,
             visibility_instructions=get_visibility_instructions(),
-            tests_per_query=llm_config.tests_per_query,
-            tool_mode=tool_mode,
+            tests_per_query=config.configuration.large_language_model.tests_per_query,
         )
         generation = self.model.llm_test_case_handler.generate_chromosomes(
             prompt,

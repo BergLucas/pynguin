@@ -290,33 +290,6 @@ def test_iteration_publishes_problem_cards(algorithm):
     algorithm._problem_cards.record_admitted.assert_called_once_with([card], generation.chromosomes)
 
 
-def test_coverage_context_rounds_present_all_targets(algorithm, monkeypatch):
-    """coverage_context: every round lists all uncovered targets.
-
-    The model chooses which one to work on (no rotation, no single-target cap).
-    """
-    monkeypatch.setattr(config.configuration.large_language_model, "coverage_context", True)
-    targets = {MagicMock(spec=GenericCallableAccessibleObject): ratio for ratio in (0.0, 0.1, 0.2)}
-    chosen: list = []
-    algorithm.model.llm_test_case_handler.generate_chromosomes.return_value = _generation()
-
-    def _capture(callables, *_args, **_kwargs):
-        chosen.append(list(callables))
-        return MagicMock(spec=LLMOnlyIterationPrompt)
-
-    with (
-        patch.object(llmonly_module, "LLMOnlyIterationPrompt", side_effect=_capture),
-        patch.object(llmonly_module, "target_name", return_value="f"),
-        patch.object(llmonly_module, "seed_coverage_context", return_value=""),
-    ):
-        algorithm._number_of_goals = 3
-        for iteration in range(2):
-            algorithm._iterations = iteration
-            algorithm._query_iteration(targets, {})
-
-    assert chosen == [list(targets), list(targets)]
-
-
 def _executed(code: str, exceptions: dict[int, BaseException]) -> tcc.TestCaseChromosome:
     (test_case,) = deserialize_code_to_testcases(
         code, test_cluster=MagicMock(), create_assertions=True

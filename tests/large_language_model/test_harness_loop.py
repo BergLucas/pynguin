@@ -220,33 +220,61 @@ def test_failed_turn_ends_conversation(agent, toolkit, handlers):
     handlers["submit_suite"].assert_not_called()
 
 
-def test_identical_results_end_a_stuck_conversation(agent, toolkit, handlers):
-    # Even after the withdrawals a weak model may loop on the same call; when
-    # every call keeps answering exactly alike, the conversation is ended
-    # instead of burning the remaining turns.
+def test_identical_results_restart_the_conversation(agent, toolkit, handlers):
+    # A model stuck on calls that all answer exactly alike is stuck on its own
+    # history: the conversation restarts from a fresh context (the original
+    # prompt plus a notice) instead of ending. A second loop then ends it.
     toolkit.call.return_value = "the same answer every time"
-    agent.script[:] = [_assistant(tool_calls=[("read_module", {"offset": 9})])] * 10
-    _content, finished = _run(agent, toolkit, handlers, max_turns=10)
+    agent.script[:] = [_assistant(tool_calls=[("read_module", {"offset": 9})])] * 40
+    _content, finished = _run(agent, toolkit, handlers, max_turns=40)
 
     assert not finished
-    # Ended after _MAX_IDENTICAL_RESULTS identical answers, not after the turns.
-    assert len(agent.turns) < 10
-    assert toolkit.call.call_count <= llmagent._MAX_IDENTICAL_RESULTS
+    # The restart is visible as a turn that opens with the fresh-context notice
+    # right after the original prompt messages.
+    restarts = [
+        turn
+        for turn in agent.turns
+        if len(turn) == 3
+        and turn[0]["role"] == "system"
+        and "fresh conversation" in turn[2]["content"]
+    ]
+    assert restarts, [len(turn) for turn in agent.turns]
+    # Both loops ran their full identical streak before acting.
+    assert len(agent.turns) >= 2 * llmagent._MAX_IDENTICAL_RESULTS
 
 
 def test_resent_identical_calls_end_a_stuck_conversation(agent, toolkit, handlers):
     # A model re-submitting the same code loops even though the answers differ
-    # (the round counter moves): the identical *calls* are what ends it.
+    # (the round counter moves): the identical *calls* trip the breaker, the
+    # restart buys one more identical streak, and the session then ends.
     rounds = iter(range(1, 100))
     handlers["submit_suite"].side_effect = lambda _args: f"After {next(rounds)} rounds, 3/47."
     agent.script[:] = [
         _assistant(tool_calls=[("submit_suite", {"code": "def test_f(): pass"})])
-    ] * 10
-    _content, finished = _run(agent, toolkit, handlers, max_turns=10)
+    ] * 40
+    _content, finished = _run(agent, toolkit, handlers, max_turns=40)
 
     assert not finished
-    assert len(agent.turns) == llmagent._MAX_IDENTICAL_RESULTS
-    assert handlers["submit_suite"].call_count == llmagent._MAX_IDENTICAL_RESULTS
+    # Two full identical streaks: the first restarts, the second ends.
+    assert handlers["submit_suite"].call_count == 2 * llmagent._MAX_IDENTICAL_RESULTS
+
+
+def test_a_model_that_works_on_after_a_restart_continues(agent, toolkit, handlers):
+    # The restart is a second chance, not a death sentence: a model that varies
+    # its calls after the fresh context keeps the session alive to its end.
+    toolkit.call.return_value = "the same answer every time"
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": line})]) for line in range(1, 6)
+    ] + [
+        _assistant(tool_calls=[("read_module", {"offset": 40})]),
+        _assistant(content="All goals are covered, I am done."),
+    ]
+    _content, finished = _run(
+        agent, toolkit, handlers, max_turns=20, finish_guard=lambda _text: None
+    )
+
+    assert finished
+    assert toolkit.call.call_count == llmagent._MAX_IDENTICAL_RESULTS + 1
 
 
 def test_varied_results_never_trigger_the_breaker(agent, toolkit, handlers):

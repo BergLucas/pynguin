@@ -108,6 +108,28 @@ _COMPACT_AFTER_CHARS = 150_000
 # The newest messages compaction never touches.
 _COMPACT_KEEP_RECENT = 12
 
+# How often a stuck conversation is restarted from a fresh context before the
+# session ends.  A stuck model (identical calls or answers in a row) is stuck on
+# its own history: it re-reads the last answer and copies it.  Starting over
+# takes away the thing it is copying while everything it learned durably (the
+# suite, the archive, the search) stays; a model that loops again in a clean
+# context was out of ideas, not distracted, and the session ends.
+_MAX_STUCK_RESTARTS = 1
+
+# The message that opens a restarted conversation (the original prompt messages
+# followed by this): the model must know its previous attempt exists, or it
+# re-reads the whole module from scratch instead of building on the suite.
+_FRESH_CONTEXT_NOTICE = (
+    "Your previous session on this module ended in a loop of repeated tool"
+    " calls, so this is a fresh conversation. Everything from it is still"
+    " there: your suite (see read_suite), the tests Pynguin kept, and your"
+    " remaining budget (budget_left). Do NOT re-read the module from the"
+    " start: read_suite and get_coverage_overview tell you where you stand."
+    " Repeat calls answer identically and a second loop ends the session:"
+    " vary what you do -- fix a failing test with replace_test, probe"
+    " something you have not probed, or call run_search."
+)
+
 
 @dataclasses.dataclass
 class _HarnessToolState:
@@ -965,7 +987,10 @@ class LLMAgent:  # noqa: PLR0904
         cache across turns; it also ends after ``max_turns``.
 
         Each assistant turn is written to the LLM call trace as one record with
-        purpose ``harness`` and the log of the tool calls it led to.
+        purpose ``harness`` and the log of the tool calls it led to.  A loop of
+        identical tool calls restarts the conversation from a fresh context
+        (the opening prompt plus a notice; the suite and archive survive in the
+        algorithm); a second loop ends the session.
 
         Args:
             request: The rendered first request (its model and sampling settings are
@@ -996,6 +1021,8 @@ class LLMAgent:  # noqa: PLR0904
         )
         messages: list[dict[str, Any]] = [dict(message) for message in request.messages]
         content: str | None = None
+        # How many times a stuck conversation was restarted from a fresh context.
+        restarts = 0
         # How many messages were in the conversation when the last turn was sent:
         # the messages after that (the model's own answer excluded) are the input
         # the next record shows.
@@ -1061,13 +1088,33 @@ class LLMAgent:  # noqa: PLR0904
             record.tool_calls = tool_log
             self._finish_harness_turn(record, record.response, usage, started)
             if state.stuck:
-                # The model loops on calls that all answer exactly alike (the
-                # withdrawals and refusals did not break it): every further turn
-                # repeats one more. End the session with what was submitted.
+                # The model loops on calls that all answer exactly alike: it is
+                # stuck on its own history, re-sending what it just saw. The
+                # history is what to throw away, not the session: everything
+                # durable (the suite source, the archive, the budget) lives in
+                # the algorithm. A model that loops again in a clean context
+                # was out of ideas rather than distracted, and the session ends.
+                restarts += 1
+                if restarts > _MAX_STUCK_RESTARTS:
+                    _logger.warning(
+                        "The harness conversation is stuck again after a fresh context; ending it."
+                    )
+                    return content, False
                 _logger.warning(
-                    "The harness conversation is stuck on identical tool results; ending it."
+                    "The harness conversation is stuck on identical tool calls;"
+                    " restarting it from a fresh context."
                 )
-                return content, False
+                messages = [dict(message) for message in request.messages]
+                messages.append({"role": "user", "content": _FRESH_CONTEXT_NOTICE})
+                state = _HarnessToolState(
+                    schemas=context_schemas + list(harness_schemas),
+                    context_names=context_names,
+                    handlers=handlers,
+                    toolkit=toolkit,
+                )
+                # The rebuilt conversation is new: its next record shows the
+                # full prompt again, like the very first turn.
+                sent_at = 0
 
         _logger.warning(
             "The harness conversation reached its %d-turn bound.",

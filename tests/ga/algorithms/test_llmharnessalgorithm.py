@@ -684,3 +684,46 @@ def test_search_instructions_only_mention_run_search_when_configured(algorithm):
     assert "run_search" not in algorithm._search_instructions()
     config.configuration.large_language_model.harness_search = config.Algorithm.DYNAMOSA
     assert "run_search" in algorithm._search_instructions()
+
+
+# ---------------------------------------------------------------------------
+# Exporting the last submission's failing tests
+# ---------------------------------------------------------------------------
+
+
+def _failing_chromosome() -> MagicMock:
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    chromosome.size.return_value = 3
+    clone = MagicMock(spec=tcc.TestCaseChromosome)
+    chromosome.clone.return_value = clone
+    return chromosome, clone
+
+
+def test_finalize_exports_only_archive_by_default(algorithm):
+    solution = MagicMock(spec=tcc.TestCaseChromosome)
+    algorithm._archive.solutions.append(solution)
+    failing, _clone = _failing_chromosome()
+    algorithm._last_failures = [failing]
+    suite = algorithm._finalize_generation()
+    assert suite.test_case_chromosomes == [solution]
+    failing.clone.assert_not_called()
+
+
+def test_finalize_exports_failing_tests_with_the_option(algorithm, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_export_failing", True)
+    solution = MagicMock(spec=tcc.TestCaseChromosome)
+    algorithm._archive.solutions.append(solution)
+    failing, clone = _failing_chromosome()
+    algorithm._last_failures = [failing]
+    suite = algorithm._finalize_generation()
+    assert suite.test_case_chromosomes == [solution, clone]
+    clone.clone.assert_not_called()
+
+
+def test_finalize_skips_empty_failing_tests(algorithm, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_export_failing", True)
+    empty = MagicMock(spec=tcc.TestCaseChromosome)
+    empty.size.return_value = 0
+    algorithm._last_failures = [empty]
+    suite = algorithm._finalize_generation()
+    assert suite.size() == 0

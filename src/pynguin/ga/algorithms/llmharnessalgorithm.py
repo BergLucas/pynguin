@@ -467,6 +467,26 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         stat.track_output_variable(RuntimeVariable.LLMOnlyIterations, self._iterations)
         return self._finalize_generation()
 
+    def _finalize_generation(self) -> tsc.TestSuiteChromosome:
+        """Exports the archive's solutions, plus the last submission's failing tests.
+
+        With ``large_language_model.harness_export_failing``, the tests that raised
+        in the last executed submission join the exported suite: like the search
+        algorithms' failing tests they are truncated at the statement that raised
+        and exported with ``@pytest.mark.xfail(strict=True)``, so the executed
+        prefix still counts for coverage. An agent writing its suite with pytest
+        gets exactly that: coverage.py counts the lines a failing test executed.
+        Without the option (default), only clean tests are exported.
+
+        Returns:
+            The final test-suite chromosome.
+        """
+        self.after_search_finish()
+        population = list(self._archive.solutions)
+        if config.configuration.large_language_model.harness_export_failing:
+            population.extend(f.clone() for f in self._last_failures if f.size() > 0)
+        return self.create_test_suite(population)
+
     def _final_safety_run(self) -> None:
         """Runs the suite one last time when the session ends on unrun edits.
 

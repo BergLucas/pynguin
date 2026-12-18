@@ -1411,6 +1411,14 @@ class LLMConfiguration:
     counting turns with tool calls and the final answer.  Bounds the agent loop
     independently of the tool-call budget."""
 
+    harness_export_failing: bool = False
+    """Also export the tests of the last ``submit_suite`` that raised, next to the
+    archive's solutions.  Like the search algorithms' failing tests, they are
+    truncated at the statement that raised and marked
+    ``@pytest.mark.xfail(strict=True)``, so the executed prefix still counts for
+    coverage (cf. ``test_case_output.no_xfail`` for the ``pytest.raises`` form).
+    Default False: only tests that ran cleanly are exported."""
+
     max_retries: int = 8
     """The maximum number of retries for LLM requests."""
 

@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     import pynguin.ga.testsuitechromosome as tsc
+    import pynguin.testcase.testcase as tc
     from pynguin.ga.algorithms.abstractmosaalgorithm import AbstractMOSAAlgorithm
     from pynguin.ga.algorithms.archive import CoverageArchive
     from pynguin.ga.chromosomefactory import ChromosomeFactory
@@ -785,14 +786,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 " replace_test) and submit again."
             )
         track_statement_ratio(result)
-        chromosomes = []
-        for test_case in result.test_cases:
-            chromosome = TestCaseChromosome(test_case=test_case, test_factory=self._test_factory)
-            for fitness_function in self._test_case_fitness_functions:
-                chromosome.add_fitness_function(fitness_function)
-            for coverage_function in self._test_suite_coverage_functions:
-                chromosome.add_coverage_function(coverage_function)
-            chromosomes.append(chromosome)
+        chromosomes = [self._chromosome_for_test_case(test_case) for test_case in result.test_cases]
         self._submissions += 1
         self._unrun_edits = 0
         # Back to work: the model may try to end again and get refused again.
@@ -811,6 +805,9 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         if note:
             parts.append(note)
         parts.append(self._coverage_summary())
+        note = self._dead_tests_note(chromosomes)
+        if note:
+            parts.append(note)
         if self._last_failures:
             parts.append(
                 "Fix each failing test with replace_test(name, code): the"
@@ -818,6 +815,79 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             )
             parts.extend(describe_failing_tests(self._last_failures))
         return "\n".join(parts)
+
+    def _chromosome_for_test_case(self, test_case: tc.TestCase) -> TestCaseChromosome:
+        """Wraps a deserialised test case as a chromosome with this search's goals.
+
+        Args:
+            test_case: The deserialised test case.
+
+        Returns:
+            The chromosome to execute and archive.
+        """
+        chromosome = TestCaseChromosome(test_case=test_case, test_factory=self._test_factory)
+        for fitness_function in self._test_case_fitness_functions:
+            chromosome.add_fitness_function(fitness_function)
+        for coverage_function in self._test_suite_coverage_functions:
+            chromosome.add_coverage_function(coverage_function)
+        return chromosome
+
+    def _dead_tests_note(self, chromosomes: list[TestCaseChromosome]) -> str:
+        """Warns about submission tests that ran cleanly yet covered no goal.
+
+        Args:
+            chromosomes: The chromosomes built from the submitted suite.
+
+        Returns:
+            The note for the tool result, or '' when no test is dead. When every
+            test that ran is dead, the likeliest cause is that the suite drives a
+            different file than the module under test (a re-exported library), so
+            the note tells the model to check the module path.
+        """
+        dead = self._dead_tests(chromosomes)
+        if not dead:
+            return ""
+        if dead >= len(chromosomes) - len(self._last_failures):
+            return (
+                f"{dead} of your tests ran cleanly but covered no goal of the"
+                " module under test. Tests that run some OTHER code do not"
+                " count: check the module path with `read_module` and make sure"
+                " your calls go to the module under test itself, not to a"
+                " library it re-exports or delegates to."
+            )
+        return (
+            f"{dead} of your tests ran cleanly but covered no goal; they"
+            " execute nothing in the module under test -- aim new tests at"
+            " the uncovered lines from the coverage tools."
+        )
+
+    def _dead_tests(self, chromosomes: list[TestCaseChromosome]) -> int:
+        """How many of a submission's tests ran cleanly yet cover no goal.
+
+        A test that runs without raising but covers nothing is invisible in the
+        failure report and invisible in the archive: the model ran 30 tests
+        against a re-exported library and was told only about the one test that
+        raised. Counting them lets the submit result name the blind spot.
+
+        Args:
+            chromosomes: The chromosomes built from the submitted suite.
+
+        Returns:
+            The number of working chromosomes that cover no goal.
+        """
+        failures = {id(chromosome) for chromosome in self._last_failures}
+        dead = 0
+        for chromosome in chromosomes:
+            if id(chromosome) in failures:
+                continue
+            result = chromosome.get_last_execution_result()
+            if result is None or result.has_test_exceptions() or result.timeout:
+                continue
+            if not any(
+                chromosome.get_is_covered(fitness) for fitness in self._test_case_fitness_functions
+            ):
+                dead += 1
+        return dead
 
     def _tool_read_suite(self, arguments: dict) -> str:
         """Runs the ``read_suite`` tool: the suite source with line numbers.

@@ -533,8 +533,6 @@ def test_empty_tests_note_names_the_decorated_test():
 
 
 def test_submit_suite_warns_about_gutted_tests(algorithm):
-    # 3 test functions in the source, the deserialiser only produced 2:
-    # the tool result must say one ran no statements and why.
     code = (
         "import pytest\n\n\n"
         "@pytest.mark.parametrize('x', [1])\n"
@@ -549,6 +547,55 @@ def test_submit_suite_warns_about_gutted_tests(algorithm):
         report = algorithm._tool_submit_suite({"code": code})
     assert "deserialised to nothing" in report
     assert "test_p" in report
+
+
+def _submitted_chromosome(*, covered: bool, exception: bool = False) -> MagicMock:
+    """A submission chromosome with a clean execution result and given coverage."""
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    chromosome.get_last_execution_result.return_value = MagicMock(
+        timeout=False, **{"has_test_exceptions.return_value": exception}
+    )
+    chromosome.get_is_covered.return_value = covered
+    return chromosome
+
+
+def test_dead_tests_counts_clean_zero_goal_tests(algorithm):
+    covered = _submitted_chromosome(covered=True)
+    dead = _submitted_chromosome(covered=False)
+    raised = _submitted_chromosome(covered=False, exception=True)
+    assert algorithm._dead_tests([covered, dead, raised]) == 1
+
+
+def test_submit_suite_hints_when_tests_cover_nothing(algorithm):
+    # 2 tests ran cleanly, neither covers a goal: the result must name the
+    # dead tests and point at the module-under-test confusion.
+    chromosomes = [_submitted_chromosome(covered=False) for _ in range(2)]
+    with (
+        _patched_deserialize(_result(test_cases=2)),
+        patch.object(algorithm, "_refresh_coverage_snapshot"),
+        patch.object(harness_module, "TestCaseChromosome", MagicMock(side_effect=chromosomes)),
+    ):
+        report = algorithm._tool_submit_suite({"code": "def test_a(): pass\ndef test_b(): pass"})
+    assert "covered no goal of the module under test" in report
+    assert "read_module" in report
+
+
+def test_submit_suite_dead_tests_note_soft_when_some_tests_cover(algorithm):
+    # One test covers a goal, two are dead: the short variant, without the
+    # wrong-module instruction.
+    chromosomes = [
+        _submitted_chromosome(covered=True),
+        _submitted_chromosome(covered=False),
+        _submitted_chromosome(covered=False),
+    ]
+    with (
+        _patched_deserialize(_result(test_cases=2)),
+        patch.object(algorithm, "_refresh_coverage_snapshot"),
+        patch.object(harness_module, "TestCaseChromosome", MagicMock(side_effect=chromosomes)),
+    ):
+        report = algorithm._tool_submit_suite({"code": "def test_a(): pass\ndef test_b(): pass"})
+    assert "covered no goal" in report
+    assert "read_module" not in report
 
 
 def test_replace_test_replaces_one_function(algorithm):

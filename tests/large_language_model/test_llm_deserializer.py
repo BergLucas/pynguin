@@ -1907,3 +1907,100 @@ def test_make_dataclass_inside_function_is_admitted(test_cluster):
     assert result.counts[Disposition.ADMITTED_UNRESOLVED_CALL] == 2
     assert "make_dataclass" in result.test_case.to_code()
     assert "Cls(x=42)" in result.test_case.to_code()
+
+
+# ---------------------------------------------------------------------------
+# Unpacking and multi-target assignments (agent-style suites)
+# ---------------------------------------------------------------------------
+
+
+def test_tuple_unpacking_is_admitted_and_binds_names(test_cluster):
+    code = """
+def test_unpack():
+    q, r = divmod(7, 2)
+    assert q == 3
+"""
+    result = _deserialize_function(code, test_cluster)
+    assert result.counts[Disposition.ADMITTED] == 1
+    assert result.counts.get(Disposition.DROPPED_UNSUPPORTED_SHAPE, 0) == 0
+    assert "q, r = divmod(7, 2)" in result.test_case.to_code()
+
+
+def test_unpacked_names_are_readable_by_later_statements(test_cluster):
+    code = """
+def test_unpack_read():
+    q, r = divmod(7, 2)
+    assert r == 0
+"""
+    result = _deserialize_function(code, test_cluster)
+    assert result.counts.get(Disposition.ASSERTION_DROPPED, 0) == 0
+    assert "q, r = divmod(7, 2)" in result.test_case.to_code()
+
+
+def test_unpacking_rebinding_keeps_later_reads_working(test_cluster):
+    code = """
+def test_rebind():
+    a, b = divmod(7, 2)
+    b = b + 1
+    assert b == 2
+"""
+    result = _deserialize_function(code, test_cluster)
+    code_out = result.test_case.to_code()
+    exec_globals: dict = {}
+    exec(compile(code_out, "<test>", "exec"), exec_globals)  # noqa: S102
+    assert exec_globals["a"] == 3
+    assert exec_globals["b"] == 2
+
+
+def test_list_unpacking_is_admitted(test_cluster):
+    code = """
+def test_list_unpack():
+    first, *rest = [1, 2, 3]
+    assert first == 1
+"""
+    result = _deserialize_function(code, test_cluster)
+    assert result.counts[Disposition.ADMITTED] == 1
+    assert "first, *rest" in result.test_case.to_code()
+
+
+def test_chained_assignment_is_admitted(test_cluster):
+    code = """
+def test_chain():
+    a = b = 4
+    assert a == b
+"""
+    result = _deserialize_function(code, test_cluster)
+    assert result.counts[Disposition.ADMITTED] == 1
+    assert "a = b = 4" in result.test_case.to_code()
+
+
+def test_augmented_assignment_is_admitted(test_cluster):
+    code = """
+def test_aug():
+    x = 1
+    x += 2
+    assert x == 3
+"""
+    result = _deserialize_function(code, test_cluster)
+    assert result.counts[Disposition.ADMITTED] == 2
+    assert "x += 2" in result.test_case.to_code()
+
+
+def test_augmented_assignment_with_unknown_target_is_dropped(test_cluster):
+    code = """
+def test_aug_unknown():
+    unknown += 1
+"""
+    result = _deserialize_function(code, test_cluster)
+    assert result.counts == Counter({Disposition.DROPPED_UNKNOWN_NAMES: 1})
+    assert result.test_case.size() == 0
+
+
+def test_unpacking_with_unknown_root_is_dropped(test_cluster):
+    code = """
+def test_unpack_unknown():
+    q, r = undefined_function()
+"""
+    result = _deserialize_function(code, test_cluster)
+    assert result.counts == Counter({Disposition.DROPPED_UNKNOWN_NAMES: 1})
+    assert result.test_case.size() == 0

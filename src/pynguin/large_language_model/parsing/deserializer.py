@@ -149,6 +149,23 @@ def _is_transparent_context_manager(item: cst.WithItem) -> bool:
     return chain[-1] in _TRANSPARENT_CONTEXT_MANAGERS or (len(chain) > 1 and chain[-2] == "patch")
 
 
+def _is_multi_target_assignment(small: cst.BaseSmallStatement) -> bool:
+    """Whether *small* is an unpacking, chained, or augmented assignment.
+
+    ``a, b = f()``, ``[a, b] = f()``, ``a = b = f()`` and ``x += 1`` all bind
+    through shapes the single-name pipeline of ``_admit_small_statement`` does
+    not model; they are kept raw by ``_keep_multi_target_assignment`` instead of
+    being dropped.
+    """
+    if isinstance(small, cst.AugAssign):
+        return True
+    if not isinstance(small, cst.Assign):
+        return False
+    if not all(isinstance(t.target, cst.Name | cst.Tuple | cst.List) for t in small.targets):
+        return False
+    return len(small.targets) > 1 or isinstance(small.targets[0].target, cst.Tuple | cst.List)
+
+
 def _try_literal(node: cst.BaseExpression) -> tuple[type, Any] | None:
     """Try to evaluate *node* as a Python literal.
 
@@ -1533,6 +1550,59 @@ class CstStatementDeserializer:
         state.testcase.add_statement(tc.Statement(node=assert_node))
         return Disposition.ASSERTION_KEPT_RAW
 
+    def _keep_multi_target_assignment(
+        self, small: cst.BaseSmallStatement, state: _FunctionDeserializationState
+    ) -> Disposition:
+        """Keep an unpacking (``a, b = f()``) or augmented (``x += 1``) assignment raw.
+
+        LLM-written tests unpack tuples constantly (``q, r = polydiv(a, b)``) and
+        the unpacked names carry most of the later assertions; dropping the
+        statement loses them all and the asserts that read them cascade into
+        ``DROPPED_UNKNOWN_NAMES``. The statement is stored verbatim -- no
+        ``var_N`` rename for its targets -- and its target names join the known
+        set, mirroring how compound statements leak their block bindings. A name
+        rebound here must leave the rename map, or later reads would be rewritten
+        to a stale ``var_N`` while this statement binds the original name. An
+        augmented assignment binds nothing but reads its target, so its roots are
+        only scope-checked.
+
+        Args:
+            small: The ``Assign`` (tuple/list target) or ``AugAssign`` statement.
+            state: The mutable per-function deserialization state.
+
+        Returns:
+            The disposition describing how the statement was handled.
+        """
+        node = cst.SimpleStatementLine(body=[small])
+        bound = (
+            {name for target in small.targets for name in _target_names(target.target)}
+            if isinstance(small, cst.Assign)
+            else set()
+        )
+        reads = _RootNameCollector.collect(node)
+        if isinstance(small, cst.AugAssign):
+            # An augmented assignment reads its target; the collector treats the
+            # target position as pure writes, so the bare target names must be
+            # required in scope here.
+            reads |= _target_names(small.target)
+        if not (reads - bound) <= state.known:
+            return Disposition.DROPPED_UNKNOWN_NAMES
+        if state.rename_map:
+            renamed = node.visit(_LocalRenamer(state.rename_map))
+            assert isinstance(renamed, cst.SimpleStatementLine)
+            node = renamed
+        state.testcase.add_statement(tc.Statement(node=node))
+        for name in sorted(bound):
+            # Bookkeeping mirrors how a compound statement's leaked bindings are
+            # promoted: the names join the known set and stay under their own
+            # name (no rename map entry), so this node and every later read
+            # agree on it. They stay out of ``bound_types_by_orig`` on purpose:
+            # a later plain assignment to one of them then keeps the name too,
+            # instead of clashing with the un-renamed binding kept here.
+            state.known.add(name)
+            state.last_index_for_name[name] = state.testcase.size() - 1
+        return Disposition.ADMITTED
+
     def _handle_ordinary_statement(
         self, small: cst.BaseSmallStatement, state: _FunctionDeserializationState
     ) -> Disposition:
@@ -1545,6 +1615,8 @@ class CstStatementDeserializer:
         Returns:
             The disposition describing how the statement was handled.
         """
+        if _is_multi_target_assignment(small):
+            return self._keep_multi_target_assignment(small, state)
         admitted = self._admit_small_statement(
             small, state.bound_types_by_orig, state.imported_bindings
         )

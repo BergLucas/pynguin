@@ -202,6 +202,45 @@ def _delete_function(source: str, name: str) -> str | None:
 _PRELUDE_KINDS = ast.ClassDef | ast.FunctionDef | ast.Assign | ast.AnnAssign
 
 
+def _empty_tests_note(source: str, kept: int) -> str:
+    """Warns about suite tests that deserialised to nothing.
+
+    The deserialiser drops a test function whose body it cannot represent: an
+    ``@pytest.mark.parametrize`` function parses, but every statement is
+    dropped, so only the test-case count reveals the loss. When fewer test
+    cases came out than the source defines, this names the decorated tests (the
+    known culprit) and gives the plain-loop rewrite, so "Ran N test functions"
+    with no coverage gain is not silently misread.
+
+    Args:
+        source: The suite source that was deserialised.
+        kept: How many test cases the deserialiser produced.
+
+    Returns:
+        The note for the tool result, or '' when nothing is missing.
+    """
+    try:
+        module = ast.parse(source)
+    except SyntaxError:
+        return ""
+    tests = [
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+    ]
+    missing = len(tests) - kept
+    if missing <= 0:
+        return ""
+    decorated = [node.name for node in tests if node.decorator_list]
+    named = f" ({', '.join(decorated[:missing])})" if decorated else ""
+    return (
+        f"Warning: {missing} of your {len(tests)} test functions deserialised to"
+        f" nothing and ran no statements{named}. A decorated test such as"
+        " `@pytest.mark.parametrize` is deserialised as empty; rewrite it as a"
+        " plain `def test_...()` that loops over its inputs."
+    )
+
+
 def _inline_module_preamble(source: str) -> str:
     """Copies the module-level definitions of a suite into every test function.
 
@@ -768,6 +807,9 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             f"Ran {len(chromosomes)} test functions from your suite"
             f" ({len(self._archive.solutions)} work and are kept by Pynguin)."
         ]
+        note = _empty_tests_note(python_code, len(result.test_cases))
+        if note:
+            parts.append(note)
         parts.append(self._coverage_summary())
         if self._last_failures:
             parts.append(

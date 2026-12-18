@@ -51,6 +51,12 @@ system_message: |
   - Derive imports from the module path: for a module path `a/b/c.py`, import the
     module under test as `from a.b.c import ...`.
   - Write test functions named `test_<function>_<scenario>`.
+  - Take the cheap coverage first: assert the module's and classes' constants that the
+    tool results showed (`__all__`, names, aliases, class attributes, defaults) before
+    diving into behaviour -- a handful of such tests covers many statements for free.
+  - Cover many inputs of one behaviour in a single test: loop over a table of
+    `(input, expected)` pairs inside the function body and assert in the loop. Never
+    use `@pytest.mark.parametrize`: Pynguin deserialises a parametrized test as empty.
   - Cover edge cases: empty inputs, `None`, boundary values, and invalid types.
   - Exercise error paths: only wrap calls in `with pytest.raises(...)` when the
     callable actually raises or propagates an uncaught exception. If the callable
@@ -61,6 +67,11 @@ system_message: |
     classes dynamically inside the test function using `type('ClassName', (), {'attr':
     value})`, or for dataclasses use `from dataclasses import make_dataclass; Cls =
     make_dataclass('Cls', [('field', type)])`. Keep tests flat and self-contained.
+  - Reach hard-to-reach code directly: call the module's non-public helpers (they show
+    in the outline), subclass the module's classes with `type(...)` to drive their
+    methods with fakes you control, and feed objects built in earlier statements of
+    the same test. A test that constructs a small fake often covers a branch no plain
+    public-API call can reach.
   - Submit a few focused tests per round instead of one huge suite: a submission whose
     tests crash or fail is told back to you, and you can fix and resubmit it.
 user_message_template: |

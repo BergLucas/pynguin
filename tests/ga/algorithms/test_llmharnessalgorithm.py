@@ -512,6 +512,45 @@ def test_submit_suite_inlines_the_preamble(algorithm):
     assert "def test_a" in captured["code"]
 
 
+def test_empty_tests_note_only_when_tests_are_missing():
+    source = "def test_a():\n    pass\n"
+    assert not harness_module._empty_tests_note(source, kept=1)
+    assert not harness_module._empty_tests_note(source, kept=2)
+    assert not harness_module._empty_tests_note("def test_a(:\n", kept=0)
+
+
+def test_empty_tests_note_names_the_decorated_test():
+    source = (
+        "import pytest\n\n\n"
+        "@pytest.mark.parametrize('x', [1, 2])\n"
+        "def test_p(x):\n    assert x\n\n\n"
+        "def test_ok():\n    assert 1\n"
+    )
+    note = harness_module._empty_tests_note(source, kept=1)
+    assert "1 of your 2 test functions deserialised to nothing" in note
+    assert "test_p" in note
+    assert "parametrize" in note
+
+
+def test_submit_suite_warns_about_gutted_tests(algorithm):
+    # 3 test functions in the source, the deserialiser only produced 2:
+    # the tool result must say one ran no statements and why.
+    code = (
+        "import pytest\n\n\n"
+        "@pytest.mark.parametrize('x', [1])\n"
+        "def test_p(x):\n    assert x\n\n\n"
+        "def test_a():\n    pass\n\n\ndef test_b():\n    pass\n"
+    )
+    with (
+        _patched_deserialize(_result(test_cases=2)),
+        patch.object(algorithm, "_refresh_coverage_snapshot"),
+        patch.object(harness_module, "TestCaseChromosome", MagicMock(spec=tcc.TestCaseChromosome)),
+    ):
+        report = algorithm._tool_submit_suite({"code": code})
+    assert "deserialised to nothing" in report
+    assert "test_p" in report
+
+
 def test_replace_test_replaces_one_function(algorithm):
     algorithm._suite_source = "def test_a():\n    pass\n\ndef test_b():\n    pass\n"
     report = algorithm._tool_replace_test({

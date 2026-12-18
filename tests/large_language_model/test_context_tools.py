@@ -140,7 +140,7 @@ def test_read_module_offset_without_limit(toolkit):
     total = len(toolkit._source_lines(toolkit._module))
     out = toolkit.read_module(offset=8)
     lines = [line for line in out.splitlines() if "|" in line]
-    # From the offset to the file's end (22 lines < the 400-line cap).
+    # From the offset to the file's end (22 lines < the read cap).
     assert len(lines) == total - 7
     assert "   8 |" in out
 

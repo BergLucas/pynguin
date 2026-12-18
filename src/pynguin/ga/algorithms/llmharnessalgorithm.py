@@ -525,6 +525,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             handlers,
             finish_guard=self._finish_guard,
             max_turns=llm_config.harness_max_turns,
+            suite_is_empty=lambda: not self._suite_source.strip(),
         )
 
     # ------------------------------------------------------------------

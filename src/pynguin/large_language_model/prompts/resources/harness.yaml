@@ -29,6 +29,10 @@ system_message: |
   1. Get the coverage overview and the module outline, and pick a few uncovered
      callables.
   2. Read their uncovered lines and bodies with the context tools.
+
+  Write your first test within a few tool calls: after four reads with an empty
+  suite, further reads are refused until you add one. An early imperfect test
+  banks its coverage the moment it runs; a read banks nothing.
   3. Check what a callable really does with `run_probe` before guessing: a probe
      is free, a wrong test wastes a round.
   4. Write a few focused tests with `replace_test` and run them with

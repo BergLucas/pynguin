@@ -104,9 +104,20 @@ _MAX_IDENTICAL_RESULTS = 5
 # tool message pairing stays valid): a weak model drowns in old coverage dumps
 # and re-reads what it already read (measured).  Like the context compaction of
 # coding agents, the model can always fetch a retired result again with a tool.
-_COMPACT_AFTER_CHARS = 150_000
+# Measured on the cluster: sessions peaked at 60-100k characters, just under the
+# old 150k bound, so compaction never fired and turns grew to 400+ s of prefill;
+# 40k characters (~10k tokens) keeps every turn small.
+_COMPACT_AFTER_CHARS = 40_000
 # The newest messages compaction never touches.
 _COMPACT_KEEP_RECENT = 12
+
+# Context-tool calls a model may spend on an empty suite before further reads are
+# refused until it writes a test. The agent arm writes its first file within two
+# turns; harness models that spent the session reading (measured: 8 reads and 4
+# probes for one module, 0 submits, exit=2) bank nothing, while an early
+# submission keeps its coverage whatever happens later. The refusal lifts the
+# moment the suite is non-empty.
+_WRITE_FIRST_AFTER_CALLS = 4
 
 # How often a stuck conversation is restarted from a fresh context before the
 # session ends.  A stuck model (identical calls or answers in a row) is stuck on
@@ -187,6 +198,66 @@ class _HarnessToolState:
     identical_calls: int = 0
     """How many calls in a row were exactly the previous call resent."""
 
+    suite_is_empty: Callable[[], bool] | None = None
+    """Tells whether the model's suite still holds no test. When it does, and
+    the model has spent ``_WRITE_FIRST_AFTER_CALLS`` context calls, further
+    reads are refused until it writes one (see that constant)."""
+
+    def _write_first_refusal(self) -> str:
+        """Answers a context read from a model that read but never wrote.
+
+        Only the context reads reach this: `run_probe` is a harness tool whose
+        answers cost a few hundred characters, not the context tools whose
+        thousand-character dumps grow every later turn.
+
+        Returns:
+            The refusal message once the read budget for an empty suite is
+            spent, or '' when the call may be served.
+        """
+        if self.context_calls < _WRITE_FIRST_AFTER_CALLS or self.suite_is_empty is None:
+            return ""
+        try:
+            empty = self.suite_is_empty()
+        except Exception:  # noqa: BLE001 - a broken probe must not kill the session
+            return ""
+        if not empty:
+            return ""
+        return (
+            f"You spent {self.context_calls} context calls and your suite still"
+            " has no test. Write one now: add it with replace_test(name, code)"
+            " from what you have already seen and submit it with submit_suite."
+            " Tests bank their coverage the moment they run, so an early"
+            " imperfect test is worth more than another read; after submitting"
+            " you may keep exploring."
+        )
+
+    def _refuse_context_call(self, name: str, key: str, max_calls: int | None) -> str:
+        """Whether a context call must be refused, and with what.
+
+        The three refusals a context read can meet, in order: the tools are
+        withdrawn (budget spent or repeat-looped), the model read its way to a
+        full context without ever writing a test (write-first guard), or this
+        exact call was already served (repeat guard).
+
+        Args:
+            name: The context tool being called.
+            key: The call's (name, arguments) identity.
+            max_calls: The configured context-call budget, for the notice.
+
+        Returns:
+            The refusal message, or '' when the call may be served.
+        """
+        if self.context_withdrawn:
+            return self.withdraw_notice or (
+                f"Context-tool budget of {max_calls} calls exhausted: work on "
+                "from what you already read, or run and submit tests."
+            )
+        if refusal := self._write_first_refusal():
+            return refusal
+        if key in self.seen_context_calls:
+            return self._refuse_repeat(name)
+        return ""
+
     def serve(self, calls: list[dict], messages: list[dict]) -> list[dict]:
         """Serves one assistant turn's tool calls, appending the results to the messages.
 
@@ -205,13 +276,10 @@ class _HarnessToolState:
             name = call["function"]["name"]
             arguments = call["function"]["arguments"]
             key = f"{name}|{arguments or ''}"
-            if name in self.context_names and self.context_withdrawn:
-                result = self.withdraw_notice or (
-                    f"Context-tool budget of {max_calls} calls exhausted: work on "
-                    "from what you already read, or run and submit tests."
-                )
-            elif name in self.context_names and key in self.seen_context_calls:
-                result = self._refuse_repeat(name)
+            if name in self.context_names and (
+                refusal := self._refuse_context_call(name, key, max_calls)
+            ):
+                result = refusal
             else:
                 self.repeat_refusals = 0
                 try:
@@ -763,22 +831,25 @@ def _tool_message(call_id: str, content: str) -> dict:
     return {"role": "tool", "tool_call_id": call_id, "content": content}
 
 
-def _compact_older_tool_results(messages: list[dict]) -> None:
+def _compact_older_tool_results(messages: list[dict], seen: set[str] | None = None) -> None:
     """Retires the old tool results of a conversation that grew too large.
 
     Past ``_COMPACT_AFTER_CHARS``, the content of every tool result older than
     the last ``_COMPACT_KEEP_RECENT`` messages becomes a one-line placeholder.
     Only the content changes: the messages, their order, and the assistant/
     tool pairing the API requires stay intact.  The model can fetch a retired
-    result again (re-read a range, re-run the suite), which a stuck loop is
-    prevented from doing by the repeat guards anyway.
+    result again (re-read a range, re-run the suite): *seen* loses the keys of
+    the retired calls, if given, so re-fetching is not refused as a repeat.
 
     Args:
         messages: The conversation, modified in place.
+        seen: The conversation's seen-context-call keys, pruned in place.
     """
     if sum(len(message.get("content") or "") for message in messages) < _COMPACT_AFTER_CHARS:
         return
     keep_from = max(2, len(messages) - _COMPACT_KEEP_RECENT)
+    retired_ids: set[str] = set()
+    retired = 0
     for message in messages[:keep_from]:
         content = message.get("content") or ""
         if message["role"] == "tool" and len(content) > 120:
@@ -787,6 +858,21 @@ def _compact_older_tool_results(messages: list[dict]) -> None:
                 " conversation small: it is gone from your context, call the"
                 " tool again if you need it]"
             )
+            retired += 1
+            if seen is not None:
+                retired_ids.add(message.get("tool_call_id") or "")
+    if seen is not None and retired_ids:
+        for message in messages:
+            for call in message.get("tool_calls") or []:
+                if call.get("id") in retired_ids:
+                    fn = call["function"]
+                    seen.discard(f"{fn['name']}|{fn['arguments'] or ''}")
+    if retired:
+        _logger.info(
+            "Harness conversation past %d characters: retired %d old tool results.",
+            _COMPACT_AFTER_CHARS,
+            retired,
+        )
 
 
 def serialize_tool_calls(message: object) -> list[dict]:
@@ -973,6 +1059,7 @@ class LLMAgent:  # noqa: PLR0904
         *,
         finish_guard: Callable[[str | None], str | None] | None = None,
         max_turns: int,
+        suite_is_empty: Callable[[], bool] | None = None,
     ) -> tuple[str | None, bool]:
         """Runs the persistent tool-calling conversation of the LLM harness.
 
@@ -1006,6 +1093,9 @@ class LLMAgent:  # noqa: PLR0904
                 string is sent back to the model instead and the conversation
                 continues.
             max_turns: The maximum number of assistant turns.
+            suite_is_empty: Tells whether the model's suite still holds no test;
+                consulted to refuse further context reads once the model has
+                read enough to write one (see ``_WRITE_FIRST_AFTER_CALLS``).
 
         Returns:
             The last text content of the conversation (None if no turn returned any),
@@ -1018,6 +1108,7 @@ class LLMAgent:  # noqa: PLR0904
             context_names=context_names,
             handlers=handlers,
             toolkit=toolkit,
+            suite_is_empty=suite_is_empty,
         )
         messages: list[dict[str, Any]] = [dict(message) for message in request.messages]
         content: str | None = None
@@ -1043,7 +1134,7 @@ class LLMAgent:  # noqa: PLR0904
             usage = CallUsage()
             started = time.perf_counter()
             sent_at = len(messages)
-            _compact_older_tool_results(messages)
+            _compact_older_tool_results(messages, state.seen_context_calls)
             message = self._send_harness_turn(turn_request, messages, usage)
             if message is None:
                 self._finish_harness_turn(record, None, usage, started)
@@ -1111,6 +1202,7 @@ class LLMAgent:  # noqa: PLR0904
                     context_names=context_names,
                     handlers=handlers,
                     toolkit=toolkit,
+                    suite_is_empty=suite_is_empty,
                 )
                 # The rebuilt conversation is new: its next record shows the
                 # full prompt again, like the very first turn.

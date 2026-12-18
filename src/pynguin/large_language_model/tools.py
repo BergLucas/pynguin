@@ -49,11 +49,13 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 #: Lines a ``read_module`` call returns by default, and the maximum a single call
-#: returns (following the Read tools of coding agents: one generous limit that is
-#: both the default and the cap, so reads come large rather than in many small
-#: slices). 400 lines is roughly 15k characters of context, a comfortable fraction
-#: of the 64k-token context the study's endpoints serve (OLLAMA_CONTEXT_LENGTH).
-MAX_LINES = 400
+#: returns. Measured on the cluster: with a 400-line cap the model reads the
+#: whole module into the conversation (one session read it eight times for 45k
+#: characters), every later turn pays that prefill, and turns of 400+ seconds
+#: ate the 600 s session. 150 lines (~6k characters) forces the outline /
+#: signatures / grep workflow coding agents use: read the body around what you
+#: are about to test, not the file.
+MAX_LINES = 150
 #: Each returned line is truncated to this many characters.
 MAX_LINE_LEN = 400
 #: Maximum number of symbols a single ``get_docstrings`` call resolves.
@@ -326,8 +328,9 @@ _TOOL_SCHEMA_ENTRIES: list[dict | list[dict]] = [
         f"longer than {MAX_LINE_LEN} characters are truncated. `offset` is the "
         f"line to start reading from and `limit` how many lines to read; both "
         f"omitted reads from the top of the file. A read never returns more "
-        f"than {MAX_LINES} lines, so prefer one read at the limit over several "
-        "small ones. Use the outline's line numbers for the offset, or grep.",
+        f"than {MAX_LINES} lines: use the outline's line numbers to read the "
+        "body of the function you are testing, or `grep`, rather than walking "
+        "the whole file.",
         {
             "module": _MODULE_ARG,
             "offset": {

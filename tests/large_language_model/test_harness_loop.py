@@ -110,7 +110,16 @@ def handlers():
     }
 
 
-def _run(agent, toolkit, handlers, *, schemas=None, finish_guard=None, max_turns=10):
+def _run(
+    agent,
+    toolkit,
+    handlers,
+    *,
+    schemas=None,
+    finish_guard=None,
+    max_turns=10,
+    suite_is_empty=None,
+):
     return agent.run_harness(
         _request(),
         _prompt(),
@@ -119,6 +128,7 @@ def _run(agent, toolkit, handlers, *, schemas=None, finish_guard=None, max_turns
         handlers,
         finish_guard=finish_guard,
         max_turns=max_turns,
+        suite_is_empty=suite_is_empty,
     )
 
 
@@ -477,3 +487,80 @@ def test_unknown_tool_gets_notice(agent, toolkit, handlers):
 
     assert finished
     assert "Unknown tool" in agent.turns[1][-1]["content"]
+
+
+def test_write_first_guard_refuses_reads_while_suite_is_empty(agent, toolkit, handlers):
+    # Four served reads with a suite that holds no test: the fifth read is
+    # refused with the write-first notice instead of served.
+    answers = iter(f"   {line} | line {line}" for line in (1, 151, 301, 451, 601))
+    toolkit.call.side_effect = lambda *_a, **_k: next(answers)
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": line})])
+        for line in (1, 151, 301, 451, 601)
+    ] + [_assistant(content="done")]
+    _content, finished = _run(agent, toolkit, handlers, max_turns=10, suite_is_empty=lambda: True)
+
+    assert finished
+    # Four reads were served; the fifth was refused by the guard, not the toolkit.
+    assert toolkit.call.call_count == llmagent._WRITE_FIRST_AFTER_CALLS
+    refusal = agent.turns[-1][-1]
+    assert refusal["role"] == "tool"
+    assert "Write one now" in refusal["content"]
+
+
+def test_write_first_guard_lifted_once_the_suite_has_a_test(agent, toolkit, handlers):
+    # Submitting (here: the suite stops being empty) lifts the guard: reads work
+    # again from the next turn on.
+    state = {"empty": True}
+    handlers["submit_suite"] = MagicMock(
+        side_effect=lambda _a: state.update(empty=False) or "1 test runs, goals 1/3."
+    )
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 151, 301, 451)
+    ] + [
+        _assistant(tool_calls=[("submit_suite", {"code": "def test_f(): pass"})]),
+        _assistant(tool_calls=[("read_module", {"offset": 601})]),
+        _assistant(content="done"),
+    ]
+    _content, finished = _run(
+        agent, toolkit, handlers, max_turns=10, suite_is_empty=lambda: state["empty"]
+    )
+
+    assert finished
+    # The read after the submission was served: 5 context calls.
+    assert toolkit.call.call_count == 5
+
+
+def test_write_first_guard_never_applies_without_probe(agent, toolkit, handlers):
+    # Without a suite probe (suite_is_empty=None), reads are never refused for
+    # not having written: every other guard behavior is unchanged.
+    answers = iter(f"   {line} | line {line}" for line in (1, 151, 301, 451, 601, 751))
+    toolkit.call.side_effect = lambda *_a, **_k: next(answers)
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": line})])
+        for line in (1, 151, 301, 451, 601, 751)
+    ] + [_assistant(content="done")]
+    _content, finished = _run(agent, toolkit, handlers, max_turns=10)
+
+    assert finished
+    assert toolkit.call.call_count == 6
+
+
+def test_compaction_lets_a_retired_result_be_fetched_again(agent, toolkit, handlers, monkeypatch):
+    # A retired read is no longer a "seen" call: re-calling it is served (the
+    # placeholder tells the model to do exactly that), not refused as a repeat.
+    toolkit.call.return_value = "x" * 40000
+    monkeypatch.setattr(llmagent, "_COMPACT_AFTER_CHARS", 60000)
+    monkeypatch.setattr(llmagent, "_COMPACT_KEEP_RECENT", 2)
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": 1})]),
+        _assistant(tool_calls=[("read_module", {"offset": 401})]),
+        _assistant(tool_calls=[("read_module", {"offset": 1})]),
+        _assistant(content="done"),
+    ]
+    _content, finished = _run(agent, toolkit, handlers, max_turns=10)
+
+    assert finished
+    # All three reads reached the toolkit: the re-fetch was not refused.
+    assert toolkit.call.call_count == 3
+    assert len(agent.turns[-1][-1]["content"]) > 1000

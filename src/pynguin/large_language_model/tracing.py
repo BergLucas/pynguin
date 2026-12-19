@@ -94,6 +94,10 @@ class CallUsage:
     cache_read_tokens: int = 0
     """Prompt tokens the server answered from its prefix cache
     (``usage.prompt_tokens_details.cached_tokens``)."""
+    request_seconds: float = 0.0
+    """Wall-clock seconds the endpoint spent answering (all retries): what
+    tokens-per-second divides by; the trace's ``latency_seconds`` additionally
+    covers the local work done for the call."""
     retries: int = 0
     error: str | None = None
     """The last error raised while sending the request, if any."""
@@ -123,6 +127,9 @@ class LLMCallRecord:
     cache_read_tokens: int = 0
     """Prompt tokens served from the server's prefix cache, see
     :attr:`CallUsage.cache_read_tokens`."""
+    request_seconds: float = 0.0
+    """Seconds the endpoint spent answering this call, see
+    :attr:`CallUsage.request_seconds`."""
     retries: int = 0
     outcome: CallOutcome = CallOutcome.FAILED
     error: str | None = None

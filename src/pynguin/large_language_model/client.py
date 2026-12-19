@@ -669,6 +669,7 @@ class OpenAIClient(LLMClient):
             call_usage.output_tokens += completion_tokens
             call_usage.reasoning_tokens += reasoning_tokens
             call_usage.cache_read_tokens += cache_read_tokens
+            call_usage.request_seconds += elapsed
 
         cache_enabled = getattr(
             config.configuration.large_language_model, "enable_response_caching", False

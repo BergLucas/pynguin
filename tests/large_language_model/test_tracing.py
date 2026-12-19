@@ -399,6 +399,7 @@ def test_client_send_accounts_reasoning_and_cache_read(monkeypatch):
     client.send(_UserPrompt("a").render_request(), usage=usage)
 
     assert (usage.reasoning_tokens, usage.cache_read_tokens) == (2, 3)
+    assert usage.request_seconds > 0
     totals = client.get_usage()
     assert (totals["reasoning_tokens"], totals["cache_read_tokens"]) == (2, 3)
 

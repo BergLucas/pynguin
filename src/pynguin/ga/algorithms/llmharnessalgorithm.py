@@ -47,6 +47,7 @@ from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    import pynguin.ga.computations as ff
     import pynguin.ga.testsuitechromosome as tsc
     import pynguin.testcase.testcase as tc
     from pynguin.ga.algorithms.abstractmosaalgorithm import AbstractMOSAAlgorithm
@@ -750,6 +751,10 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             " session ends at a hard deadline and only submitted tests survive."
             " A failing test costs nothing but the fix, and `replace_test` fixes"
             " one function without rewriting the suite.",
+            "- Grow the suite one or two tests at a time: the submit result"
+            " names what EACH test gained, so add a test, resubmit, and build"
+            " on the ones that cover new goals while rewriting the ones that"
+            " cover nothing new.",
             "- Before writing a big suite or running a search, check"
             " `budget_left` (it also reports your generation speed) and size the"
             " work to what is still affordable.",
@@ -813,22 +818,29 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         # Back to work: the model may try to end again and get refused again.
         self._guard_refusals = 0
         self._announce_refusals = 0
+        # The goals covered before this submission: a test's own value is the
+        # goals IT covers that were not covered yet, which the per-test report
+        # of the result below tells the model.
+        goals_before = set(self._archive.covered_goals)
         # response=None: a failing submission is not repaired in the background, the
         # model sees the failures in this tool result and fixes them itself.
         self._integrate(LLMGeneration(chromosomes=chromosomes))
         self._refresh_coverage_snapshot()
 
+        failures = {id(chromosome) for chromosome in self._last_failures}
+        ran_cleanly = len(chromosomes) - len(failures)
         parts = [
             f"Ran {len(chromosomes)} test functions from your suite"
-            f" ({len(self._archive.solutions)} work and are kept by Pynguin)."
+            f" ({ran_cleanly} ran cleanly; the archive keeps"
+            f" {len(self._archive.solutions)})."
         ]
+        parts.append(
+            self._per_test_report(chromosomes, result.test_names, goals_before, failures)
+        )
         note = _empty_tests_note(python_code, len(result.test_cases))
         if note:
             parts.append(note)
         parts.append(self._coverage_summary())
-        note = self._dead_tests_note(chromosomes)
-        if note:
-            parts.append(note)
         if self._last_failures:
             parts.append(
                 "Fix each failing test with replace_test(name, code): the"
@@ -853,62 +865,79 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             chromosome.add_coverage_function(coverage_function)
         return chromosome
 
-    def _dead_tests_note(self, chromosomes: list[TestCaseChromosome]) -> str:
-        """Warns about submission tests that ran cleanly yet covered no goal.
+    def _per_test_report(
+        self,
+        chromosomes: list[TestCaseChromosome],
+        names: list[str],
+        goals_before: set[ff.TestCaseFitnessFunction],
+        failures: set[int],
+    ) -> str:
+        """Reports what EACH submitted test function gained, one line per test.
+
+        The aggregate "N tests cover M goals" tells the model nothing it can
+        act on: with a mixed submission it cannot tell the tests that gained
+        goals from the ones that repeat covered ground or run other code (the
+        trace of a 27b session shows it diagnosing "duplicate imports" — a
+        guess — because "4 work and are kept" hid which of its 9 tests were
+        the four). Naming every test with its own outcome gives the same view
+        a `pytest` run gives an agent, and the per-test credit — the goals it
+        covered that were still uncovered when the submission started — is the
+        gradient an incremental suite grows on.
 
         Args:
-            chromosomes: The chromosomes built from the submitted suite.
+            chromosomes: The chromosomes built from the submitted suite, in
+                suite order.
+            names: The ``test_...`` names the test cases were deserialised
+                from (may be shorter than ``chromosomes``; unnamed tests are
+                numbered).
+            goals_before: The goals covered before this submission ran.
+            failures: The ``id``s of the chromosomes that did not run cleanly.
 
         Returns:
-            The note for the tool result, or '' when no test is dead. When every
-            test that ran is dead, the likeliest cause is that the suite drives a
-            different file than the module under test (a re-exported library), so
-            the note tells the model to check the module path.
+            One line per test, plus the note of the blind spot when every
+            clean test covered nothing (the suite drives a library the module
+            re-exports, the likeliest cause measured on the cluster).
         """
-        dead = self._dead_tests(chromosomes)
-        if not dead:
-            return ""
-        if dead >= len(chromosomes) - len(self._last_failures):
-            return (
-                f"{dead} of your tests ran cleanly but covered no goal of the"
-                " module under test. Tests that run some OTHER code do not"
-                " count: check the module path with `read_module` and make sure"
-                " your calls go to the module under test itself, not to a"
-                " library it re-exports or delegates to."
-            )
-        return (
-            f"{dead} of your tests ran cleanly but covered no goal; they"
-            " execute nothing in the module under test -- aim new tests at"
-            " the uncovered lines from the coverage tools."
-        )
-
-    def _dead_tests(self, chromosomes: list[TestCaseChromosome]) -> int:
-        """How many of a submission's tests ran cleanly yet cover no goal.
-
-        A test that runs without raising but covers nothing is invisible in the
-        failure report and invisible in the archive: the model ran 30 tests
-        against a re-exported library and was told only about the one test that
-        raised. Counting them lets the submit result name the blind spot.
-
-        Args:
-            chromosomes: The chromosomes built from the submitted suite.
-
-        Returns:
-            The number of working chromosomes that cover no goal.
-        """
-        failures = {id(chromosome) for chromosome in self._last_failures}
+        lines: list[str] = []
         dead = 0
-        for chromosome in chromosomes:
+        clean = 0
+        for index, chromosome in enumerate(chromosomes):
+            name = names[index] if index < len(names) else f"test_{index}"
             if id(chromosome) in failures:
+                lines.append(f"- {name} did not run cleanly: its source and error are below.")
                 continue
-            result = chromosome.get_last_execution_result()
-            if result is None or result.has_test_exceptions() or result.timeout:
-                continue
-            if not any(
-                chromosome.get_is_covered(fitness) for fitness in self._test_case_fitness_functions
-            ):
+            clean += 1
+            covered = {
+                goal
+                for goal in self._test_case_fitness_functions
+                if chromosome.get_is_covered(goal)
+            }
+            if not covered:
                 dead += 1
-        return dead
+                lines.append(f"- {name} ran cleanly but covered no goal.")
+            elif covered - goals_before:
+                new = len(covered - goals_before)
+                lines.append(f"- {name} covers {new} new goal{'s' if new != 1 else ''}.")
+            else:
+                lines.append(
+                    f"- {name} ran cleanly, but covers only goals another test"
+                    " already covers: rewrite it to reach uncovered lines."
+                )
+        if dead and dead == clean:
+            lines.append(
+                "Every test that ran cleanly covered no goal of the module under"
+                " test. Tests that run some OTHER code do not count: check the"
+                " module path with `read_module` and make sure your calls go to"
+                " the module under test itself, not to a library it re-exports"
+                " or delegates to."
+            )
+        elif dead:
+            lines.append(
+                f"{dead} of your tests ran cleanly but covered no goal; they"
+                " execute nothing in the module under test -- aim new tests at"
+                " the uncovered lines from the coverage tools."
+            )
+        return "\n".join(lines)
 
     def _tool_read_suite(self, arguments: dict) -> str:
         """Runs the ``read_suite`` tool: the suite source with line numbers.

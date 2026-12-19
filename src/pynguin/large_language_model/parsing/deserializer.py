@@ -118,6 +118,10 @@ class DeserializationResult:
     import_names_dropped: int = 0
     #: External (non-SUT) imports extracted from the source.
     external_imports: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
+    #: The ``test_...`` names the kept test cases were deserialised from, in the
+    #: same order as ``test_cases``. Lets the harness's submit result name the
+    #: tests the model wrote instead of numbering them positionally.
+    test_names: list[str] = dataclasses.field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -2021,6 +2025,7 @@ def deserialize_code_to_testcases(
 
     deserializer = CstStatementDeserializer(test_cluster, create_assertions=create_assertions)
     test_cases: list[tc.TestCase] = []
+    test_names: list[str] = []
     counts: collections.Counter[Disposition] = collections.Counter()
 
     for stmt_ in module.body:
@@ -2043,6 +2048,7 @@ def deserialize_code_to_testcases(
             logger.debug("Dropped %s: its code does not compile.", stmt_.name.value)
         else:
             test_cases.append(testcase)
+            test_names.append(stmt_.name.value)
             logger.debug(
                 "Successfully imported %s (%s).",
                 stmt_.name.value,

@@ -87,11 +87,19 @@ def algorithm():
     return algorithm
 
 
-def _result(*, status: ParseStatus = ParseStatus.OK, test_cases: int = 2) -> DeserializationResult:
+def _result(
+    *,
+    status: ParseStatus = ParseStatus.OK,
+    test_cases: int = 2,
+    test_names: list[str] | None = None,
+) -> DeserializationResult:
     return DeserializationResult(
         test_cases=[MagicMock() for _ in range(test_cases)],
         status=status,
         counts=collections.Counter({Disposition.ADMITTED: test_cases * 3}),
+        test_names=test_names if test_names is not None else [
+            f"test_{i}" for i in range(test_cases)
+        ],
     )
 
 
@@ -559,11 +567,44 @@ def _submitted_chromosome(*, covered: bool, exception: bool = False) -> MagicMoc
     return chromosome
 
 
-def test_dead_tests_counts_clean_zero_goal_tests(algorithm):
+def test_per_test_report_classes_each_test(algorithm):
     covered = _submitted_chromosome(covered=True)
     dead = _submitted_chromosome(covered=False)
     raised = _submitted_chromosome(covered=False, exception=True)
-    assert algorithm._dead_tests([covered, dead, raised]) == 1
+    report = algorithm._per_test_report(
+        [covered, dead, raised],
+        ["test_a", "test_b", "test_c"],
+        goals_before=set(),
+        failures={id(raised)},
+    )
+    assert "- test_a covers 3 new goals." in report
+    assert "- test_b ran cleanly but covered no goal." in report
+    assert "- test_c did not run cleanly" in report
+    # Some test covered goals: the soft note, not the wrong-module one.
+    assert "covered no goal; they" in report
+    assert "read_module" not in report
+
+
+def test_per_test_report_goals_before_makes_repeat_redundant(algorithm):
+    covered = _submitted_chromosome(covered=True)
+    report = algorithm._per_test_report(
+        [covered],
+        ["test_a"],
+        goals_before=set(algorithm._test_case_fitness_functions),
+        failures=set(),
+    )
+    assert "covers only goals another test already covers" in report
+
+
+def test_per_test_report_all_dead_names_the_module_blind_spot(algorithm):
+    report = algorithm._per_test_report(
+        [_submitted_chromosome(covered=False) for _ in range(2)],
+        ["test_a", "test_b"],
+        goals_before=set(),
+        failures=set(),
+    )
+    assert "Every test that ran cleanly covered no goal" in report
+    assert "read_module" in report
 
 
 def test_submit_suite_hints_when_tests_cover_nothing(algorithm):

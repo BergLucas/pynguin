@@ -662,10 +662,11 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             _harness_tool(
                 "run_probe",
                 "Execute a throwaway Python snippet in the same environment as"
-                " your tests and report its stdout and traceback. Use it BEFORE"
-                " writing a test to check what a callable really accepts and"
-                " returns (signatures, types, exceptions, attribute names): a"
-                " probe is free, a guessed submission wastes a round.",
+                " your tests and report its stdout and traceback. Use it to"
+                " DEBUG a failing test: check the one thing its error asks"
+                " about (a signature, a return value, an exception), then fix"
+                " the test. Do not use it to explore the module before"
+                " writing: exploration banks nothing, a submitted test does.",
                 {
                     "code": {
                         "type": "string",
@@ -744,9 +745,13 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             "- Do the work with tool calls, not with prose: describing the tests"
             " you plan to write does nothing, write them directly into the"
             " `replace_test(name=..., code=...)` call.",
-            "- Probe before you guess: `run_probe(code=...)` runs a throwaway"
-            " snippet and shows its output and traceback; use it to check what a"
-            " callable really accepts and returns before writing a test for it.",
+            "- Use `run_probe(code=...)` to DEBUG, not to explore: it runs a"
+            " throwaway snippet and shows its output and traceback, so use it"
+            " when a test fails and you cannot tell from the error what the"
+            " callable did. Write the test first: a wrong guess is cheap, you"
+            " see the error, probe the one thing the error asks about, then"
+            " fix the test with `replace_test`. Probing many callables before"
+            " writing anything banks nothing.",
             "- Run the suite as you go instead of saving tests for the end: the"
             " session ends at a hard deadline and only submitted tests survive."
             " A failing test costs nothing but the fix, and `replace_test` fixes"

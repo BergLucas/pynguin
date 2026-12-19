@@ -111,12 +111,12 @@ _COMPACT_AFTER_CHARS = 40_000
 # The newest messages compaction never touches.
 _COMPACT_KEEP_RECENT = 12
 
-# Context-tool calls a model may spend on an empty suite before further reads are
-# refused until it writes a test. The agent arm writes its first file within two
-# turns; harness models that spent the session reading (measured: 8 reads and 4
-# probes for one module, 0 submits, exit=2) bank nothing, while an early
-# submission keeps its coverage whatever happens later. The refusal lifts the
-# moment the suite is non-empty.
+# Context-tool reads AND probes a model may spend on an empty suite before
+# further reads and probes are refused until it writes a test. The agent arm
+# writes its first file within two turns; harness models that spent the session
+# exploring (measured: 58 probes for one module, 0 submits) bank nothing, while
+# an early submission keeps its coverage whatever happens later. The refusal
+# lifts the moment the suite is non-empty.
 _WRITE_FIRST_AFTER_CALLS = 4
 
 # How often a stuck conversation is restarted from a fresh context before the
@@ -200,19 +200,22 @@ class _HarnessToolState:
 
     suite_is_empty: Callable[[], bool] | None = None
     """Tells whether the model's suite still holds no test. When it does, and
-    the model has spent ``_WRITE_FIRST_AFTER_CALLS`` context calls, further
-    reads are refused until it writes one (see that constant)."""
+    the model has spent ``_WRITE_FIRST_AFTER_CALLS`` reads or probes, further
+    reads and probes are refused until it writes one (see that constant)."""
 
     def _write_first_refusal(self) -> str:
-        """Answers a context read from a model that read but never wrote.
+        """Answers a context read or probe from a model that read but never wrote.
 
-        Only the context reads reach this: `run_probe` is a harness tool whose
-        answers cost a few hundred characters, not the context tools whose
-        thousand-character dumps grow every later turn.
+        `run_probe` counts toward the read budget: a probe answers in a few
+        hundred characters, but a session that probes its way past the budget
+        without writing one test banks nothing either (measured: a 2b session
+        with 58 probes and 0 tests, a 27b session with 19, both ending with an
+        empty suite). Once the guard fires, reads AND probes are refused: the
+        only unblocked calls left are the ones that write.
 
         Returns:
-            The refusal message once the read budget for an empty suite is
-            spent, or '' when the call may be served.
+            The refusal message once the exploration budget for an empty suite
+            is spent, or '' when the call may be served.
         """
         if self.context_calls < _WRITE_FIRST_AFTER_CALLS or self.suite_is_empty is None:
             return ""
@@ -223,12 +226,13 @@ class _HarnessToolState:
         if not empty:
             return ""
         return (
-            f"You spent {self.context_calls} context calls and your suite still"
-            " has no test. Write one now: add it with replace_test(name, code)"
-            " from what you have already seen and submit it with submit_suite."
-            " Tests bank their coverage the moment they run, so an early"
-            " imperfect test is worth more than another read; after submitting"
-            " you may keep exploring."
+            f"You spent {self.context_calls} reads and probes and your suite"
+            " still has no test. Write one now: add it with"
+            " replace_test(name, code) from what you have already seen and"
+            " submit it with submit_suite. Tests bank their coverage the"
+            " moment they run, so an early imperfect test is worth more than"
+            " another read; after submitting, reads and probes are yours again"
+            " (and a failing test is exactly what a probe is for)."
         )
 
     def _refuse_context_call(self, name: str, key: str, max_calls: int | None) -> str:
@@ -258,6 +262,27 @@ class _HarnessToolState:
             return self._refuse_repeat(name)
         return ""
 
+    def _refusal_for(self, name: str, key: str, max_calls: int | None) -> str:
+        """The refusal a call meets before it is served, or '' when served.
+
+        A context read goes through the three context refusals; `run_probe`
+        only meets the write-first guard, which counts it (probing an empty
+        suite explores without banking, see _write_first_refusal).
+
+        Args:
+            name: The tool being called.
+            key: The call's (name, arguments) identity.
+            max_calls: The configured context-call budget, for the notice.
+
+        Returns:
+            The refusal message, or '' when the call may be served.
+        """
+        if name in self.context_names:
+            return self._refuse_context_call(name, key, max_calls)
+        if name == "run_probe":
+            return self._write_first_refusal()
+        return ""
+
     def serve(self, calls: list[dict], messages: list[dict]) -> list[dict]:
         """Serves one assistant turn's tool calls, appending the results to the messages.
 
@@ -276,9 +301,7 @@ class _HarnessToolState:
             name = call["function"]["name"]
             arguments = call["function"]["arguments"]
             key = f"{name}|{arguments or ''}"
-            if name in self.context_names and (
-                refusal := self._refuse_context_call(name, key, max_calls)
-            ):
+            if refusal := self._refusal_for(name, key, max_calls):
                 result = refusal
             else:
                 self.repeat_refusals = 0
@@ -294,6 +317,10 @@ class _HarnessToolState:
                     except Exception as e:
                         _logger.exception("Harness tool %s failed", name)
                         result = f"{name} failed: {e!r}. Try again with corrected arguments."
+                    if name == "run_probe":
+                        # A probe explores the module: it spends the write-first
+                        # budget like a context read (see _write_first_refusal).
+                        self.context_calls += 1
                     if name in {"submit_suite", "run_search"}:
                         # The suite changed: coverage views are worth re-reading.
                         self.seen_context_calls.clear()

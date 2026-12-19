@@ -158,6 +158,47 @@ def test_read_module_grep(toolkit):
     assert "no line" in out
 
 
+def test_outline_pages_with_offset(toolkit):
+    # The fake module has 4 outline lines; limit shortens the list and points
+    # at the rest, offset pages to it (same contract as read_module).
+    first = toolkit.get_module_outline(limit=2)
+    assert "definitions 1-2 of 4" in first
+    assert "2 more definitions: call again with offset=2" in first
+    rest = toolkit.get_module_outline(offset=2)
+    assert "definitions 3-4 of 4" in rest
+    assert "end of the outline" in rest
+    assert "no definition beyond position 10" in toolkit.get_module_outline(offset=10)
+
+
+def test_api_signatures_pages_by_entry(toolkit):
+    # The fake module exposes add and Calc: limit=1 lists one entry and points
+    # at the rest; the offset pages to it.
+    first = toolkit.get_api_signatures(limit=1)
+    assert "entries 1-1 of 2" in first
+    assert "1 more entries: call again with offset=1" in first
+    rest = toolkit.get_api_signatures(offset=1)
+    assert "entries 2-2 of 2" in rest
+    assert "beyond position" in toolkit.get_api_signatures(offset=10)
+
+
+def test_docstrings_page_with_offset_and_limit(toolkit):
+    asked = ["add", "Calc.mul", "module"]
+    first = toolkit.get_docstrings(asked, limit=1)
+    assert "Add two numbers." in first
+    assert "more symbols omitted: call again with offset=1" in first
+    assert "Multiply." not in first
+    rest = toolkit.get_docstrings(asked, offset=1)
+    assert "Multiply." in rest
+    assert "Docstring of the fake module." in rest
+
+
+def test_docstrings_truncate_a_long_doc(toolkit, monkeypatch):
+    monkeypatch.setattr("pynguin.large_language_model.tools.MAX_DOCSTRING_CHARS", 10)
+    out = toolkit.get_docstrings(["add"])
+    assert "Add two nu" in out
+    assert "docstring truncated" in out
+
+
 def test_unknown_module_is_rejected(toolkit):
     assert toolkit.read_module(module="os") == NO_CONTEXT
     assert toolkit.get_module_outline(module="os.path..x") == NO_CONTEXT

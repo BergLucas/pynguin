@@ -38,7 +38,7 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 import pynguin.configuration as config
-from pynguin.refinement.api_signatures import describe_module_api
+from pynguin.refinement.api_signatures import api_entries
 from pynguin.utils.report import CoverageReport, latest_coverage_report
 
 if TYPE_CHECKING:
@@ -63,6 +63,17 @@ MAX_DOCSTRING_SYMBOLS = 24
 #: Callables a single ``get_coverage_overview`` call lists by default, and the
 #: most it lists with `limit`.
 COVERAGE_LIMIT = 15
+#: Definitions a single ``get_module_outline`` call lists by default, and the
+#: most it lists with `limit`. The bigger study modules' outlines run to 10k
+#: characters (measured); 100 signature lines stay near 2k characters.
+OUTLINE_LIMIT = 100
+#: Lines a single ``get_api_signatures`` call returns by default, and the most
+#: it returns with `limit` (one line per class header or function signature).
+API_LIMIT = 100
+#: Characters a single ``get_docstrings`` entry returns. Library docstrings run
+#: to thousands of characters and repeat what the source shows; the head of a
+#: docstring carries the summary and the parameter list.
+MAX_DOCSTRING_CHARS = 1500
 #: Definitions a single ``find_symbol`` call lists by default, and the most it
 #: lists with `limit`.
 MAX_SYMBOL_RESULTS = 20
@@ -144,8 +155,9 @@ def _truncate_result(name: str, result: str) -> str:
     if cut > 0:
         head = head[:cut]
     shown = head.count("\n") + 1
-    if name in {"read_module", "get_coverage_overview", "find_symbol"}:
-        how = "call this tool again with offset set past the last line you saw"
+    if name in {"read_module", "get_coverage_overview", "find_symbol", "get_module_outline",
+                "get_api_signatures", "get_docstrings"}:
+        how = "call this tool again with offset set past the last entry you saw"
     else:
         how = "call this tool again for a smaller part (e.g. fewer symbols)"
     return head + f"\n[output truncated after {shown} lines: {how} to continue]"
@@ -230,25 +242,62 @@ _TOOL_SCHEMA_ENTRIES: list[dict | list[dict]] = [
         "get_module_outline",
         "List the classes, functions and methods of a project module with their "
         "signature and line number, without their bodies. Use it to find out what a "
-        "module defines and which source lines to read.",
-        {"module": _MODULE_ARG},
+        f"module defines and which source lines to read. Lists at most "
+        f"{OUTLINE_LIMIT} definitions; `offset` pages past the ones you already "
+        "saw.",
+        {
+            "module": _MODULE_ARG,
+            "offset": {
+                "type": "integer",
+                "description": "How many definitions to skip (0-based).",
+            },
+            "limit": {
+                "type": "integer",
+                "description": f"How many definitions to list, at most {OUTLINE_LIMIT}.",
+            },
+        },
         [],
     ),
     _tool(
         "get_api_signatures",
         "Show how to call the public classes and functions of a project module: "
         "constructor and function signatures with their annotations. Use it before "
-        "writing calls so that arguments match the real API.",
-        {"module": _MODULE_ARG},
+        "writing calls so that arguments match the real API. Lists at most "
+        f"{API_LIMIT} entries (one class or function each); `offset` pages past "
+        "the ones you already saw.",
+        {
+            "module": _MODULE_ARG,
+            "offset": {
+                "type": "integer",
+                "description": "How many API entries to skip (0-based).",
+            },
+            "limit": {
+                "type": "integer",
+                "description": f"How many entries to list, at most {API_LIMIT}.",
+            },
+        },
         [],
     ),
     _tool(
         "get_docstrings",
         "Return the docstrings of symbols of a project module (the module itself, a "
         "function name, or 'Class.method'). Use it to learn intended behaviour, "
-        "arguments and exceptions of specific symbols.",
+        "arguments and exceptions of specific symbols. Returns at most "
+        f"{MAX_DOCSTRING_SYMBOLS} docstrings per call (each capped at "
+        f"{MAX_DOCSTRING_CHARS} characters); `offset` pages past symbols you "
+        "already saw.",
         {
             "module": _MODULE_ARG,
+            "offset": {
+                "type": "integer",
+                "description": "How many of the requested symbols to skip (0-based).",
+            },
+            "limit": {
+                "type": "integer",
+                "description": (
+                    f"How many docstrings to return, at most {MAX_DOCSTRING_SYMBOLS}."
+                ),
+            },
             "symbols": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -517,11 +566,17 @@ class ModuleContextTools:
     # The tools
     # ------------------------------------------------------------------
 
-    def get_module_outline(self, module: str | None = None) -> str:
+    def get_module_outline(
+        self, module: str | None = None, offset: int = 0, limit: int | None = None
+    ) -> str:
         """Lists the definitions of a module with signatures and line numbers.
 
         Args:
             module: The module name; None for the module under test.
+            offset: How many (already seen) definitions to skip; 0 starts at the
+                first one.
+            limit: How many definitions to list; omit it for the default, and
+                either way capped at :data:`OUTLINE_LIMIT`.
 
         Returns:
             The outline, or a notice that no context is available.
@@ -549,7 +604,26 @@ class ModuleContextTools:
         header += ")\n"
         if not out:
             return header + f"# {target.__name__}: no top-level definitions"
-        return header + "\n".join(out)
+        try:
+            start = max(0, int(offset))
+            count = OUTLINE_LIMIT if limit is None else min(OUTLINE_LIMIT, max(1, int(limit)))
+        except (TypeError, ValueError):
+            start, count = 0, OUTLINE_LIMIT
+        page = out[start : start + count]
+        if not page:
+            return header + f"# no definition beyond position {start} ({len(out)} in total)"
+        rest = len(out) - start - len(page)
+        footer = (
+            f"\n# {rest} more definitions: call again with offset={start + len(page)}"
+            if rest
+            else "\n# end of the outline"
+        )
+        return (
+            header
+            + f"definitions {start + 1}-{start + len(page)} of {len(out)}:\n"
+            + "\n".join(page)
+            + footer
+        )
 
     def _outline_node(self, node: ast.stmt, out: list[str], indent: str = "") -> None:
         if isinstance(node, ast.ClassDef):
@@ -562,11 +636,17 @@ class ModuleContextTools:
             with contextlib.suppress(Exception):
                 out.append(f"line {node.lineno:4d} | {indent}{ast.unparse(node)[:100]}")
 
-    def get_api_signatures(self, module: str | None = None) -> str:
-        """Shows how to call the public API of a module, from its objects in memory.
+    def get_api_signatures(
+        self, module: str | None = None, offset: int = 0, limit: int | None = None
+    ) -> str:
+        """Shows how to call the public API of a module, one slice of its entries.
 
         Args:
             module: The module name; None for the module under test.
+            offset: How many (already seen) API entries to skip; 0 starts at the
+                first one. An entry is one class (with its methods) or function.
+            limit: How many entries to list; omit it for the default, and either
+                way capped at :data:`API_LIMIT`.
 
         Returns:
             The API summary, or a notice that no context is available.
@@ -574,29 +654,72 @@ class ModuleContextTools:
         target = self._resolve(module)
         if target is None:
             return NO_CONTEXT
-        summary = describe_module_api(target)
-        if not summary:
+        entries = api_entries(target)
+        if not entries:
             return f"# {target.__name__}: no public classes or functions"
-        return summary
+        try:
+            start = max(0, int(offset))
+            count = API_LIMIT if limit is None else min(API_LIMIT, max(1, int(limit)))
+        except (TypeError, ValueError):
+            start, count = 0, API_LIMIT
+        page = entries[start : start + count]
+        if not page:
+            return f"# {target.__name__}: no API entry beyond position {start}"
+        rest = len(entries) - start - len(page)
+        footer = (
+            f"\n# {rest} more entries: call again with offset={start + len(page)}"
+            if rest
+            else ""
+        )
+        shown = "\n".join(page)
+        if len(shown) > MAX_RESULT_CHARS:
+            shown = _truncate_result("get_api_signatures", shown)
+        return (
+            f"# public API of {target.__name__}, entries {start + 1}-{start + len(page)}"
+            f" of {len(entries)}:\n{shown}{footer}"
+        )
 
-    def get_docstrings(self, symbols: list[str], module: str | None = None) -> str:
+    def get_docstrings(
+        self,
+        symbols: list[str],
+        module: str | None = None,
+        offset: int = 0,
+        limit: int | None = None,
+    ) -> str:
         """Returns the docstrings of symbols of a module, from its objects in memory.
 
         Args:
             symbols: The dotted symbol names; ``module`` selects the module's own
                 docstring.
             module: The module name; None for the module under test.
+            offset: How many (already asked) symbols to skip; 0 starts at the
+                first one.
+            limit: How many docstrings to return; omit it for the default, and
+                either way capped at :data:`MAX_DOCSTRING_SYMBOLS`.
 
         Returns:
-            The docstrings, or a notice that no context is available.
+            The docstrings, or a notice that no context is available. Each one
+            is capped at :data:`MAX_DOCSTRING_CHARS`: a library docstring that
+            continues into examples lives in the source, which ``read_module``
+            reads around its line range.
         """
         target = self._resolve(module)
         if target is None:
             return NO_CONTEXT
         import inspect  # noqa: PLC0415
 
+        try:
+            start = max(0, int(offset))
+            count = (
+                MAX_DOCSTRING_SYMBOLS
+                if limit is None
+                else min(MAX_DOCSTRING_SYMBOLS, max(1, int(limit)))
+            )
+        except (TypeError, ValueError):
+            start, count = 0, MAX_DOCSTRING_SYMBOLS
+        asked = list(symbols)[start : start + count]
         out: list[str] = []
-        for symbol in list(symbols)[:MAX_DOCSTRING_SYMBOLS]:
+        for symbol in asked:
             if not isinstance(symbol, str) or not _SYMBOL_RE.fullmatch(symbol):
                 out.append(f"{symbol!r}: invalid symbol name")
                 continue
@@ -605,9 +728,21 @@ class ModuleContextTools:
                 out.append(f"{symbol}: not found in {target.__name__}")
                 continue
             doc = inspect.getdoc(obj)
+            if doc and len(doc) > MAX_DOCSTRING_CHARS:
+                doc = (
+                    doc[:MAX_DOCSTRING_CHARS]
+                    + "\n[docstring truncated: the rest lives in the source, see"
+                    " the tool that gave the line range]"
+                )
             out.append(f"{symbol}:\n{doc}" if doc else f"{symbol}: (no docstring)")
         if not symbols:
             return "get_docstrings: pass at least one symbol name"
+        rest = len(symbols) - start - len(asked)
+        if rest:
+            out.append(
+                f"# {rest} more symbols omitted: call again"
+                f" with offset={start + len(asked)}"
+            )
         return "\n\n".join(out)
 
     @staticmethod

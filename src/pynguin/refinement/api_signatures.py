@@ -124,6 +124,39 @@ def _describe_class(name: str, cls: type, members: list[tuple[str, Any]], *, own
     return "\n".join([header, *_method_lines(cls)])
 
 
+def api_entries(module: Any) -> list[str]:
+    """The public API of *module*, one entry per class or function.
+
+    Each entry is the class header (constructor signature, public methods) or
+    the function signature; the order is deterministic (the module's own
+    members first), which is what lets :func:`describe_module_api` cut the
+    list at a character bound and the LLM context tools page through it.
+
+    Args:
+        module: The module under test.
+
+    Returns:
+        The entries, empty if the module has no public classes or functions.
+    """
+    try:
+        members = _public_members(module)
+    except Exception:  # noqa: BLE001
+        return []
+    module_name = getattr(module, "__name__", None)
+    entries: list[str] = []
+    for name, obj in members:
+        try:
+            if inspect.isclass(obj):
+                own = obj.__module__ == module_name
+                entry = _describe_class(name, obj, members, own=own)
+            else:
+                entry = f"def {name}{_signature(obj)}"
+        except Exception:  # noqa: BLE001, S112
+            continue
+        entries.append(entry)
+    return entries
+
+
 def describe_module_api(module: Any, max_chars: int | None = DEFAULT_MAX_CHARS) -> str:
     """Summarize how to call the public classes and functions of *module*.
 
@@ -139,24 +172,14 @@ def describe_module_api(module: Any, max_chars: int | None = DEFAULT_MAX_CHARS) 
     Returns:
         The summary, or ``""`` if the module has no public classes or functions.
     """
-    try:
-        members = _public_members(module)
-    except Exception:  # noqa: BLE001
-        return ""
-    module_name = getattr(module, "__name__", None)
-    entries: list[str] = []
+    entries = api_entries(module)
+    if max_chars is None or max_chars <= 0:
+        return "\n".join(entries)
+    kept: list[str] = []
     size = 0
-    for name, obj in members:
-        try:
-            if inspect.isclass(obj):
-                own = obj.__module__ == module_name
-                entry = _describe_class(name, obj, members, own=own)
-            else:
-                entry = f"def {name}{_signature(obj)}"
-        except Exception:  # noqa: BLE001, S112
-            continue
-        if max_chars and max_chars > 0 and size + len(entry) + 1 > max_chars:
+    for entry in entries:
+        if size + len(entry) + 1 > max_chars:
             break
-        entries.append(entry)
+        kept.append(entry)
         size += len(entry) + 1
-    return "\n".join(entries)
+    return "\n".join(kept)

@@ -50,8 +50,10 @@ from pynguin.large_language_model.prompts.uncoveredtargetsprompt import (
     UncoveredTargetsPrompt,
 )
 from pynguin.large_language_model.tools import (
+    API_LIMIT,
     COVERAGE_LIMIT,
     MAX_LINES,
+    OUTLINE_LIMIT,
     ModuleContextTools,
 )
 from pynguin.large_language_model.tracing import (
@@ -840,12 +842,14 @@ def get_context_tool_instructions() -> str:
         "with the outline's line numbers and prefer one read at the limit over "
         "several small ones. Use it for bodies you cannot infer.",
         "- `get_docstrings(symbols=[...])` returns the docstrings of named "
-        "symbols; use it to learn intended behaviour and exceptions.",
+        "symbols (each one capped; page the rest with `offset`); use it to "
+        "learn intended behaviour and exceptions.",
         "- `get_module_outline(module=...)` outlines an already imported project "
-        "module: call it without the module argument for the module under test, "
+        f"module (at most {OUTLINE_LIMIT} definitions per call, `offset` pages): "
+        "call it without the module argument for the module under test, "
         "or pass the dotted name of one of its dependencies.",
         "- `get_api_signatures(module=...)` shows how to call another project "
-        "module's public classes and functions.",
+        f"module's public classes and functions ({API_LIMIT} entries per call).",
     ]
     return (
         "Context tools (they read the module under test; those noted also take "

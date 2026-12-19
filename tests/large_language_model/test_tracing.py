@@ -100,12 +100,22 @@ def _records(trace_dir) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def _response(content: str, prompt_tokens: int = 10, completion_tokens: int = 5) -> MagicMock:
+def _response(
+    content: str,
+    prompt_tokens: int = 10,
+    completion_tokens: int = 5,
+    reasoning: str = "",
+    cached_tokens: int | None = None,
+) -> MagicMock:
     response = MagicMock()
     response.choices = [MagicMock()]
     response.choices[0].message.content = content
     response.usage.prompt_tokens = prompt_tokens
     response.usage.completion_tokens = completion_tokens
+    if reasoning:
+        response.choices[0].message.reasoning = reasoning
+    if cached_tokens is not None:
+        response.usage.prompt_tokens_details.cached_tokens = cached_tokens
     return response
 
 
@@ -371,6 +381,38 @@ def test_client_send_fills_usage(monkeypatch):
     assert (usage.input_tokens, usage.output_tokens, usage.error) == (4, 2, None)
     assert client.is_timeout_error(TimeoutError())
     assert not client.is_timeout_error(ValueError())
+
+
+def test_client_send_accounts_reasoning_and_cache_read(monkeypatch):
+    # The thinking text is the only account of reasoning tokens Ollama gives
+    # (its usage counts them inside completion_tokens), cached_tokens the only
+    # one of prefix-cache reads: both must reach the per-call and total usage.
+    monkeypatch.setattr("pynguin.large_language_model.client.get_llm_url", lambda: None)
+    sdk = MagicMock()
+    sdk.chat.completions.create.return_value = _response(
+        "x", 4, 9, reasoning="y" * 8, cached_tokens=3
+    )
+    monkeypatch.setattr("pynguin.large_language_model.client.openai.OpenAI", lambda **_: sdk)
+    client = OpenAIClient(api_key=_FakeSecret(), model="test-model")
+    usage = CallUsage()
+
+    client.send(_UserPrompt("a").render_request(), usage=usage)
+
+    assert (usage.reasoning_tokens, usage.cache_read_tokens) == (2, 3)
+    totals = client.get_usage()
+    assert (totals["reasoning_tokens"], totals["cache_read_tokens"]) == (2, 3)
+
+
+def test_query_records_reasoning_and_cache_read_tokens(agent, trace_dir):
+    agent.sdk.chat.completions.create.return_value = _response(
+        _GOOD, 12, 7, reasoning="t" * 10, cached_tokens=5
+    )
+
+    agent.query(_UserPrompt("hello"))
+
+    (record,) = _records(trace_dir)
+    # 10 reasoning characters estimate to 3 tokens, 8 rounded up.
+    assert (record["reasoning_tokens"], record["cache_read_tokens"]) == (3, 5)
 
 
 def test_conversation_repair_prompt_extends_conversation():

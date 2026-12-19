@@ -29,6 +29,7 @@ import pynguin.ga.testcasechromosomefactory as tccf
 import pynguin.islands
 from pynguin import generator
 from pynguin.analyses.constants import EmptyConstantProvider
+from pynguin.ga.algorithms import llmharnessalgorithm
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
 from pynguin.ga.algorithms.generationalgorithm import GenerationAlgorithm
 from pynguin.ga.algorithms.lldynamosaalgorithm import LLDynaMOSAAlgorithm
@@ -300,7 +301,12 @@ def test_only_known_algorithms_subclass_dynamosa_across_pynguin():
             except TypeError:
                 continue
 
-    assert subclasses == {LLDynaMOSAAlgorithm, LogosDynaMOSAAlgorithm}
+    assert subclasses == {
+        LLDynaMOSAAlgorithm,
+        LogosDynaMOSAAlgorithm,
+        # The LLM harness runs a DynaMOSA over the suite its model banks.
+        llmharnessalgorithm._EmbeddedDynaMOSA,
+    }
 
 
 def test_new_fds_from_hands_out_numbers_from_the_floor_only_inside_the_context():

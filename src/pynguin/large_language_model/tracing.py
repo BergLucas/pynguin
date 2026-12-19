@@ -87,6 +87,13 @@ class CallUsage:
 
     input_tokens: int = 0
     output_tokens: int = 0
+    reasoning_tokens: int = 0
+    """Tokens the model spent thinking, estimated from the reasoning text the
+    server returned (``completion_tokens`` includes them, but Ollama reports no
+    counter for them, so they cannot be read from the usage)."""
+    cache_read_tokens: int = 0
+    """Prompt tokens the server answered from its prefix cache
+    (``usage.prompt_tokens_details.cached_tokens``)."""
     retries: int = 0
     error: str | None = None
     """The last error raised while sending the request, if any."""
@@ -111,6 +118,11 @@ class LLMCallRecord:
     latency_seconds: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
+    reasoning_tokens: int = 0
+    """Estimated thinking tokens, see :attr:`CallUsage.reasoning_tokens`."""
+    cache_read_tokens: int = 0
+    """Prompt tokens served from the server's prefix cache, see
+    :attr:`CallUsage.cache_read_tokens`."""
     retries: int = 0
     outcome: CallOutcome = CallOutcome.FAILED
     error: str | None = None

@@ -176,6 +176,58 @@ def _run_coroutine_sync(coro: Coroutine[Any, Any, _T]) -> _T:
         return pool.submit(asyncio.run, coro).result()
 
 
+def _reasoning_text(message: Any) -> str:
+    """The reasoning (thinking) text of a response message, '' when it has none.
+
+    The OpenAI SDK types the chat message without a reasoning field, but keeps
+    the extra fields a server like Ollama sends with it, under either name.
+    """
+    text = getattr(message, "reasoning", None)
+    if text is None:
+        text = (getattr(message, "model_extra", None) or {}).get("reasoning")
+    return text if isinstance(text, str) else ""
+
+
+def _reasoning_tokens(usage: Any, reasoning: str) -> int:
+    """The thinking tokens of a response, from the server's counter or estimated.
+
+    Ollama counts thinking tokens in ``completion_tokens`` but reports no
+    counter for them (ollama/ollama#19093), so the only account of the thinking
+    a model did is the ``reasoning`` text it returns; the estimate is the 4
+    characters per token OpenCode's accounting falls back on too. A server that
+    does send ``completion_tokens_details.reasoning_tokens`` wins over the
+    estimate; with thinking disabled (the study's ``reasoning_effort=none``)
+    both are 0.
+
+    Args:
+        usage: The ``response.usage`` object, or None.
+        reasoning: The reasoning text of the response message, '' if none.
+
+    Returns:
+        The reasoning token count.
+    """
+    details = getattr(usage, "completion_tokens_details", None) if usage is not None else None
+    counted = getattr(details, "reasoning_tokens", None)
+    if isinstance(counted, int):
+        return counted
+    return (len(reasoning) + 3) // 4 if reasoning else 0
+
+
+def _cached_tokens(usage: Any) -> int:
+    """The prompt tokens a response's usage reports as served from the cache.
+
+    Args:
+        usage: The ``response.usage`` object, or None if the server sent none.
+
+    Returns:
+        ``usage.prompt_tokens_details.cached_tokens``, 0 when absent (a server
+        or model without prefix-cache reporting).
+    """
+    details = getattr(usage, "prompt_tokens_details", None) if usage is not None else None
+    cached = getattr(details, "cached_tokens", None)
+    return cached if isinstance(cached, int) else 0
+
+
 class LLMClient(abc.ABC):
     """Abstract base class for LLM clients."""
 
@@ -373,6 +425,8 @@ class OpenAIClient(LLMClient):
         self._retries = 0
         self._input_tokens = 0
         self._output_tokens = 0
+        self._reasoning_tokens = 0
+        self._cache_read_tokens = 0
         self._time_seconds = 0.0
         self._calls_with_no_python_code = 0
         self._is_cancelled = False
@@ -455,6 +509,8 @@ class OpenAIClient(LLMClient):
                 "retries": self._retries,
                 "input_tokens": self._input_tokens,
                 "output_tokens": self._output_tokens,
+                "reasoning_tokens": self._reasoning_tokens,
+                "cache_read_tokens": self._cache_read_tokens,
                 "time_seconds": self._time_seconds,
                 "calls_with_no_python_code": self._calls_with_no_python_code,
                 "logical_queries": self._logical_queries,
@@ -472,6 +528,8 @@ class OpenAIClient(LLMClient):
             self._cache_hits = 0
             self._input_tokens = 0
             self._output_tokens = 0
+            self._reasoning_tokens = 0
+            self._cache_read_tokens = 0
             self._time_seconds = 0.0
             self._calls_with_no_python_code = 0
 
@@ -586,9 +644,11 @@ class OpenAIClient(LLMClient):
         completion_tokens = (
             (getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
         )
+        cache_read_tokens = _cached_tokens(usage)
 
         message = response.choices[0].message
         content = message.content
+        reasoning_tokens = _reasoning_tokens(usage, _reasoning_text(message))
 
         has_no_code = False
         if content:
@@ -599,12 +659,16 @@ class OpenAIClient(LLMClient):
         with self._lock:
             self._input_tokens += prompt_tokens
             self._output_tokens += completion_tokens
+            self._reasoning_tokens += reasoning_tokens
+            self._cache_read_tokens += cache_read_tokens
             self._time_seconds += elapsed
             if has_no_code:
                 self._calls_with_no_python_code += 1
         if call_usage is not None:
             call_usage.input_tokens += prompt_tokens
             call_usage.output_tokens += completion_tokens
+            call_usage.reasoning_tokens += reasoning_tokens
+            call_usage.cache_read_tokens += cache_read_tokens
 
         cache_enabled = getattr(
             config.configuration.large_language_model, "enable_response_caching", False

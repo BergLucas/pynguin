@@ -794,6 +794,8 @@ def _finish_record(
     else:
         record.input_tokens = usage.input_tokens
         record.output_tokens = usage.output_tokens
+        record.reasoning_tokens = usage.reasoning_tokens
+        record.cache_read_tokens = usage.cache_read_tokens
         record.retries = usage.retries
         if response is not None:
             record.outcome = CallOutcome.OK

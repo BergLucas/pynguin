@@ -1018,3 +1018,37 @@ def test_pytest_guard_judges_the_last_run(algorithm, monkeypatch):
     # Past the bound, even failures do not keep the session alive.
     algorithm._guard_refusals = harness_module._MAX_GUARD_REFUSALS + 5
     assert algorithm._finish_guard("done") is None
+
+
+def test_repeated_empty_commit_points_at_replace_test(algorithm):
+    # First refusal: the standard message. Second one in a row: the refusal
+    # offers the escape (replace_test takes the code as an argument).
+    first = algorithm._tool_write_suite({})
+    assert "nothing to commit" in first
+    assert "replace_test" not in first
+    second = algorithm._tool_write_suite({})
+    assert "nothing to commit" in second
+    assert "twice" in second
+    assert "replace_test" in second
+    # A real commit resets the streak.
+    algorithm._tool_write_suite({"code": "def test_a():\n    pass\n"})
+    assert algorithm._empty_commit_streak == 0
+    assert "twice" not in algorithm._tool_write_suite({})
+
+
+def test_pytest_collection_error_reports_the_recipe(algorithm, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_pytest", True
+    )
+    monkeypatch.setattr(config.configuration.test_case_output, "output_path", str(tmp_path))
+    monkeypatch.setattr(config.configuration, "module_name", "foo")
+    run = {
+        "exit": 2, "percent": 0.0, "outcomes": {},
+        "output": "ERROR collecting test_foo.py\nE ModuleNotFoundError:"
+        " No module named 'matplotlib'",
+    }
+    monkeypatch.setattr(algorithm, "_exec_pytest", lambda *_a: run)
+    algorithm._suite_source = "import matplotlib\n\ndef test_a():\n    pass\n"
+    report = algorithm._tool_submit_suite({})
+    assert "A collection error means pytest could not even import your file" in report
+    assert "MagicMock" in report

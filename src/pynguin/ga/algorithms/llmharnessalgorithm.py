@@ -530,6 +530,10 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         self._backup = ""
         self._backups_banked = 0
         self._backups_taken = 0
+        # Consecutive write_suite calls whose answer held no block: from the
+        # second one the refusal points at replace_test, the escape from an
+        # announce-loop (measured r14: 48 pure announcements, 9b stuck).
+        self._empty_commit_streak = 0
         # The time.monotonic point the search budget runs out at (None: no cap).
         self._deadline: float | None = None
         # pytest mode (``harness_pytest``): the scratch folder the suite is
@@ -986,14 +990,25 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             # feedback that tells the model where to continue.
             code = _final_block(str(arguments.get("__answer__") or "")) or ""
         if not code.strip():
+            self._empty_commit_streak += 1
+            extra = ""
+            if self._empty_commit_streak >= 2:
+                extra = (
+                    " You have now tried this twice without writing the block. Do"
+                    " it differently: add the tests one function at a time with"
+                    " replace_test(name=..., code=...), which takes the function"
+                    " source as an argument -- no code block needed -- then call"
+                    " submit_suite."
+                )
             return (
                 "write_suite: nothing to commit -- your message held no"
                 " ```python block. Put the FULL suite source (imports and every"
                 " test_ function) in one ```python block at the END of THIS"
                 " message and call write_suite again, or pass the source as the"
                 " code= argument. A message that only announces the tests"
-                " commits nothing."
+                " commits nothing." + extra
             )
+        self._empty_commit_streak = 0
         self._suite_source = code
         if arguments.get("run"):
             return self._run_suite()
@@ -1390,6 +1405,21 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 "The suite hit the pytest timeout: split or delete the test that"
                 " hangs (an infinite loop inside the module is worth a test that"
                 " shows it with a bounded input)."
+            )
+        if not outcomes and "ERROR collecting" in run["output"]:
+            parts.append(
+                "A collection error means pytest could not even import your file,"
+                " so NONE of your tests ran. The two usual causes: a syntax error"
+                " (fix the exact line the traceback names), or a module-level"
+                " `import` of a package that is not installed here -- an OPTIONAL"
+                " dependency (matplotlib, pandas, numba, ...). For the second:"
+                " build a stand-in inside each test that needs it, before the"
+                " import -- `import sys, unittest.mock`, then"
+                " `sys.modules['matplotlib'] = unittest.mock.MagicMock()` (one"
+                " line per submodule the module imports), then import the module"
+                " under test -- or import it in a try/except and skip the test"
+                " when it fails. Keep the module-level header of your file"
+                " importable."
             )
         if failed or run["exit"] not in {0, 1}:
             tail = run["output"][-5000:]

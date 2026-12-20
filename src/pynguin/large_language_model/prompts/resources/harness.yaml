@@ -93,6 +93,13 @@ system_message: |
     loop, whichever reads better.
   - Factor fakes and builders into module-level classes or helper functions of
     your file when several tests share them.
+  - The module under test may need an OPTIONAL dependency that is NOT installed
+    (matplotlib, pandas, ...): importing it at module level makes pytest drop
+    your ENTIRE file (collection error, 0% coverage). Never import the missing
+    package or the module under test at module level: inside each test that
+    needs them, register stand-ins FIRST (`import sys, unittest.mock`, then
+    `sys.modules['matplotlib'] = unittest.mock.MagicMock()` per submodule), and
+    import the module under test after that, in the same test.
   {% else %}
   A submission is not run as pytest: Pynguin deserialises each `test_` function
   into its own test-case format, statement by statement. Keep that format in

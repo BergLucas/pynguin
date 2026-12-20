@@ -12,7 +12,11 @@ import ast
 import contextlib
 import copy
 import datetime
+import importlib
+import inspect
+import json
 import logging
+import os
 import re
 import subprocess  # noqa: S404
 import sys
@@ -32,6 +36,7 @@ from pynguin.ga.testcasechromosome import TestCaseChromosome
 from pynguin.large_language_model.llmagent import (
     get_context_tool_instructions,
     get_importable_module_path,
+    get_module_path,
     get_visibility_instructions,
 )
 from pynguin.large_language_model.llmtestcasehandler import (
@@ -45,7 +50,13 @@ from pynguin.large_language_model.parsing.deserializer import (
 )
 from pynguin.large_language_model.prompts.harnessprompt import HarnessPrompt
 from pynguin.large_language_model.tools import ModuleContextTools
-from pynguin.utils.report import get_coverage_report, record_coverage_report
+from pynguin.utils.report import (
+    CoverageEntry,
+    CoverageReport,
+    LineAnnotation,
+    get_coverage_report,
+    record_coverage_report,
+)
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
@@ -110,6 +121,32 @@ def search_deadline(stopping_conditions: Iterable[StoppingCondition]) -> float |
                 time.monotonic() + stopping_condition.limit() - stopping_condition.current_value()
             )
     return None
+
+
+def _pytest_outcomes(output: str) -> dict[str, str]:
+    """The per-test outcome lines of a ``pytest -q -rA`` run's output.
+
+    The ``-rA`` short summary writes one ``STATUS path::name`` line per test.
+    The bare name (after the last ``::``) keys the dict: the suite file's name
+    is noise for a model that knows its own test names.  Repeated statuses of
+    one name (a flaky re-run) keep the worst one, PASSED last wins over PASSED.
+
+    Args:
+        output: The captured pytest output.
+
+    Returns:
+        ``{test name: status}``, empty when the run collected nothing.
+    """
+    outcomes: dict[str, str] = {}
+    rank = {"PASSED": 0, "SKIPPED": 1, "XFAIL": 1, "XPASS": 2, "FAILED": 3, "ERROR": 4}
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in rank and "::" in parts[1]:
+            status = parts[0]
+            name = parts[1].rsplit("::", 1)[-1]
+            if rank[status] >= rank.get(outcomes.get(name, ""), -1):
+                outcomes[name] = status
+    return outcomes
 
 
 def _test_function_names(source: str) -> list[str]:
@@ -495,6 +532,15 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         self._backups_taken = 0
         # The time.monotonic point the search budget runs out at (None: no cap).
         self._deadline: float | None = None
+        # pytest mode (``harness_pytest``): the scratch folder the suite is
+        # written to and run in (None until the first submit), how many pytest
+        # runs happened, and the last run's outcome for the summary prose.
+        self._pytest_dir: Path | None = None
+        self._pytest_runs = 0
+        self._last_pytest: dict[str, Any] | None = None
+        # pytest mode: the source the export writes verbatim (set on every
+        # submit; read by generator.finalize_generation_result).
+        self.raw_export_source: str | None = None
 
     # ------------------------------------------------------------------
     # The search main loop
@@ -568,6 +614,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             search_instructions=self._search_instructions(),
             session_info=self._session_info(),
             visibility_instructions=get_visibility_instructions(),
+            harness_pytest=llm_config.harness_pytest,
         )
         candidate = ModuleContextTools.for_module_under_test()
         toolkit: ModuleContextTools | None = candidate if candidate.available else None
@@ -631,18 +678,31 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             ``large_language_model.harness_search`` is set.
         """
         llm_config = config.configuration.large_language_model
+        pytest_mode = llm_config.harness_pytest
         schemas = [
             _harness_tool(
                 "submit_suite",
-                "Run your stored test suite: Pynguin deserialises the current"
-                " suite source, executes every test, records the working ones and"
-                " reports how many goals and how much coverage the suite now"
-                " reaches, plus the exact error of every test that failed and"
-                " every statement deserialisation dropped with its reason (fix"
-                " those shapes: a dropped statement earns no coverage). Write"
-                " or change the source first (write_suite, replace_test, `edit`);"
-                " submit again after every few edits: only submitted tests"
-                " survive the session's deadline.",
+                (
+                    "Run your stored test suite with real pytest and coverage.py:"
+                    " every test function of the file runs exactly as pytest runs"
+                    " it (fixtures, parametrize, mocks all work) and the report"
+                    " gives each test's PASSED/FAILED status, the module's"
+                    " coverage percent, and the full failure tracebacks. Write"
+                    " or change the source first (write_suite, replace_test,"
+                    " `edit`); submit again after every few edits: only submitted"
+                    " tests score, and the coverage this tool reports is exactly"
+                    " the coverage your suite is scored on."
+                    if pytest_mode
+                    else "Run your stored test suite: Pynguin deserialises the current"
+                    " suite source, executes every test, records the working ones and"
+                    " reports how many goals and how much coverage the suite now"
+                    " reaches, plus the exact error of every test that failed and"
+                    " every statement deserialisation dropped with its reason (fix"
+                    " those shapes: a dropped statement earns no coverage). Write"
+                    " or change the source first (write_suite, replace_test, `edit`);"
+                    " submit again after every few edits: only submitted tests"
+                    " survive the session's deadline."
+                ),
                 {},
                 [],
             ),
@@ -1017,6 +1077,8 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         Returns:
             The per-test and coverage report for the model.
         """
+        if config.configuration.large_language_model.harness_pytest:
+            return self._run_suite_pytest()
         python_code = self._suite_source
         if not python_code.strip():
             return (
@@ -1080,6 +1142,265 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 " function's source is below with its exact error."
             )
             parts.extend(describe_failing_tests(self._last_failures))
+        return "\n".join(parts)
+
+    # ------------------------------------------------------------------
+    # pytest mode (``large_language_model.harness_pytest``)
+    # ------------------------------------------------------------------
+
+    def _run_suite_pytest(self) -> str:
+        """Runs, measures and reports the suite source with real pytest (submit half).
+
+        The suite is written verbatim to ``test_case_output.output_path`` (the
+        folder the benchmark scores, so the exported suite is the submitted one)
+        and executed in a subprocess under coverage.py, the way the study's
+        ``measure_coverage`` scores it: the model optimises the metric it is
+        scored on, and every pytest shape (fixtures, ``parametrize``, mocks,
+        module-level fakes) works because nothing is deserialised.
+
+        Returns:
+            The per-test and coverage report for the model.
+        """
+        python_code = self._suite_source
+        if not python_code.strip():
+            return (
+                "submit_suite: your suite is empty. Write it with write_suite"
+                " first."
+            )
+        tests_dir = Path(config.configuration.test_case_output.output_path)
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        module_alias_part = config.configuration.module_name.rsplit(".", 1)[-1]
+        suite_file = tests_dir / f"test_{module_alias_part}.py"
+        suite_file.write_text(python_code, encoding="utf-8")
+        self.raw_export_source = python_code
+        self._pytest_dir = tests_dir
+        self._pytest_runs += 1
+        self._submissions += 1
+        self._unrun_edits = 0
+        self._guard_refusals = 0
+        self._announce_refusals = 0
+
+        run = self._exec_pytest(tests_dir, suite_file)
+        self._last_pytest = run
+        self._refresh_coverage_snapshot_pytest(run)
+        return self._pytest_report(python_code, run)
+
+    def _exec_pytest(self, tests_dir: Path, suite_file: Path) -> dict[str, Any]:
+        """Runs the suite file under coverage.py and parses its pytest outcome.
+
+        ``--include`` restricts coverage to the module's source file, exactly as
+        the benchmark's scoring does, so the percent the model sees is the
+        percent in ``report.json``.  The subprocess gets the pynguin process's
+        ``sys.path`` through ``PYTHONPATH``: in the pynguin run the SUT is
+        importable through the instrumented loader's path entries, and the
+        pytest subprocess must resolve the same module.
+
+        Args:
+            tests_dir: The folder to run pytest in (holds the suite file).
+            suite_file: The suite file to run.
+
+        Returns:
+            A dict with the exit code, coverage percent, per-test outcome
+            lines, and the tail of the pytest output.
+        """
+        module_source = ""
+        with contextlib.suppress(Exception):
+            source_path = get_module_path()
+            if source_path.is_file():
+                module_source = str(source_path)
+        env = dict(os.environ)
+        joined = os.pathsep.join(sys.path)
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = f"{existing}{os.pathsep}{joined}" if existing else joined
+        command = [sys.executable, "-m", "coverage", "run", "--data-file", ".coverage.harness"]
+        if module_source:
+            command += ["--include", module_source]
+        command += [
+            "-m",
+            "pytest",
+            suite_file.name,
+            "-q",
+            "-rA",
+            "--no-header",
+            "-p",
+            "no:cacheprovider",
+        ]
+        timeout = self._pytest_timeout()
+        try:
+            proc = subprocess.run(  # noqa: S603
+                command,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=tests_dir,
+                env=env,
+                check=False,
+            )
+            output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            exit_code = proc.returncode
+        except subprocess.TimeoutExpired:
+            output = f"(the pytest run was killed after {timeout}s)"
+            exit_code = 124
+        except OSError as error:
+            output = f"(could not start pytest: {error})"
+            exit_code = 127
+        percent = self._coverage_percent(tests_dir)
+        outcomes = _pytest_outcomes(output)
+        return {
+            "exit": exit_code,
+            "percent": percent,
+            "outcomes": outcomes,
+            "output": output,
+        }
+
+    def _pytest_timeout(self) -> int:
+        """The seconds a single submit's pytest run may take.
+
+        A hanging test would otherwise sit on the session's remaining budget:
+        the bound follows the deadline, with enough slack to still finish a run
+        the scoring harness itself would let run unbounded.
+
+        Returns:
+            The subprocess timeout in seconds.
+        """
+        if self._deadline is None:
+            return 300
+        return int(max(30, min(300, self._deadline - time.monotonic() + 30)))
+
+    @staticmethod
+    def _coverage_percent(tests_dir: Path) -> float:
+        """The module's coverage percent of the last ``coverage run`` in the folder."""
+        json_file = tests_dir / "coverage.harness.json"
+        try:
+            subprocess.run(  # noqa: S603
+                [
+                    sys.executable,
+                    "-m",
+                    "coverage",
+                    "json",
+                    "--data-file",
+                    ".coverage.harness",
+                    "-o",
+                    json_file.name,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=tests_dir,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return 0.0
+        if not json_file.is_file():
+            return 0.0
+        try:
+            data = json.loads(json_file.read_text(errors="replace"))
+        except ValueError:
+            return 0.0
+        files: dict[str, Any] = data.get("files") or {}
+        entry: dict[str, Any] = next(iter(files.values()), {})
+        summary: dict[str, Any] = entry.get("summary") or {}
+        if summary.get("num_statements"):
+            return float(summary["percent_covered_display"])
+        return 0.0
+
+    def _refresh_coverage_snapshot_pytest(self, run: dict[str, Any]) -> None:
+        """Records the pytest run's coverage.py result as the context tools' snapshot.
+
+        The instrumented executor is not involved in pytest mode (the tests run
+        in a subprocess), so the report is rebuilt from the ``coverage json``
+        output: one line annotation per statement coverage.py saw.  Branch
+        outcomes are not in that file, so the hint prose falls back to the
+        never-executed-lines diagnosis.
+        """
+        try:
+            module = importlib.import_module(config.configuration.module_name)
+            source = inspect.getsourcelines(module)[0]
+            json_file = (self._pytest_dir or Path.cwd()) / "coverage.harness.json"
+            data = json.loads(json_file.read_text(errors="replace"))
+            files: dict[str, Any] = data.get("files") or {}
+            entry: dict[str, Any] = next(iter(files.values()), {})
+            executed = set(entry.get("executed_lines") or [])
+            missing = set(entry.get("missing_lines") or [])
+        except Exception:  # noqa: BLE001
+            _logger.debug("Could not build the coverage snapshot from pytest", exc_info=True)
+            return
+        annotations = []
+        for index in range(len(source)):
+            line_no = index + 1
+            existing = 1 if line_no in executed | missing else 0
+            covered = 1 if line_no in executed else 0
+            entry_totals = CoverageEntry(covered=covered, existing=existing)
+            annotations.append(
+                LineAnnotation(
+                    line_no, entry_totals, CoverageEntry(), CoverageEntry(), entry_totals
+                )
+            )
+        lines_entry = CoverageEntry(covered=len(executed), existing=len(executed) + len(missing))
+        record_coverage_report(
+            CoverageReport(
+                module=config.configuration.module_name,
+                source=source,
+                branches=CoverageEntry(),
+                branchless_code_objects=CoverageEntry(),
+                lines=lines_entry,
+                line_annotations=annotations,
+                line_coverage=run["percent"] / 100.0,
+            )
+        )
+
+    def _pytest_report(self, python_code: str, run: dict[str, Any]) -> str:
+        """Builds the submit result message of a pytest run.
+
+        Args:
+            python_code: The suite source that was run.
+            run: The outcome dict of :meth:`_exec_pytest`.
+
+        Returns:
+            The report for the model: per-test outcome, coverage, failure detail.
+        """
+        outcomes: dict[str, str] = run["outcomes"]
+        tests = _test_function_names(python_code)
+        # parametrize expands test_a into test_a[1], test_a[2], ...: the base
+        # name owns its cases, which count as passed only when all of them did.
+        case_results: dict[str, set[str]] = {}
+        for name, status in outcomes.items():
+            case_results.setdefault(name.split("[", 1)[0], set()).add(status)
+        passed = [
+            name
+            for name in tests
+            if case_results.get(name) and case_results[name] <= {"PASSED", "SKIPPED", "XFAIL"}
+        ]
+        failed = [name for name in tests if name not in passed and case_results.get(name)]
+        parts = [
+            f"pytest ran your suite: {len(tests)} test functions,"
+            f" {len(passed)} passed, {len(failed)} failed"
+            f" (exit {run['exit']}); module coverage {run['percent']:.0f}%."
+        ]
+        if outcomes:
+            known = set(tests)
+            lines = [
+                f"{status} {name}"
+                for name, status in outcomes.items()
+                if name.split("[", 1)[0] in known
+            ] or [f"{status} {name}" for name, status in list(outcomes.items())[:40]]
+            parts.append("Per test:\n" + "\n".join(lines[:60]))
+        if run["exit"] == 124:
+            parts.append(
+                "The suite hit the pytest timeout: split or delete the test that"
+                " hangs (an infinite loop inside the module is worth a test that"
+                " shows it with a bounded input)."
+            )
+        if failed or run["exit"] not in {0, 1}:
+            tail = run["output"][-5000:]
+            parts.append(
+                "Failures (fix each with replace_test(name, code)):\n" + tail
+            )
+        if not tests:
+            parts.append(
+                "Your file defines no test_ functions: pytest collected nothing."
+                " Define module-level functions named test_<name>."
+            )
         return "\n".join(parts)
 
     def _chromosome_for_test_case(self, test_case: tc.TestCase) -> TestCaseChromosome:
@@ -1521,6 +1842,8 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         """
         if not self.resources_left():
             return None
+        if config.configuration.large_language_model.harness_pytest:
+            return self._finish_guard_pytest(text)
         announcement = bool(_ANNOUNCEMENT_RE.search(text or ""))
         if announcement and self._announce_refusals < _MAX_ANNOUNCEMENT_REFUSALS:
             # "I'll now write the tests..." is not an attempt to end: the model
@@ -1587,6 +1910,74 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             " get_function_coverage, write tests for it with replace_test, run"
             " them with submit_suite. If you truly cannot improve the coverage"
             " further, answer without a tool call once more to end the session."
+        )
+
+    def _finish_guard_pytest(self, text: str | None) -> str | None:
+        """Judges a plain answer in pytest mode (the goals are not tracked there).
+
+        Without the instrumented archive there is no goal set to point at, so
+        the guard judges the last pytest run instead: a session that never
+        measured a suite, or whose last run left failures, is sent back to work
+        the same bounded number of times as the deserialising guard does.
+
+        Args:
+            text: The plain answer the model gave.
+
+        Returns:
+            None to end the session, or the message the model gets back.
+        """
+        announcement = bool(_ANNOUNCEMENT_RE.search(text or ""))
+        if announcement and self._announce_refusals < _MAX_ANNOUNCEMENT_REFUSALS:
+            self._announce_refusals += 1
+            pending = len(_test_function_names(self._suite_source))
+            if pending and self._pytest_runs == 0:
+                return (
+                    f"Your suite holds {pending} test functions that were never"
+                    " run. Call submit_suite now to run them with pytest, then"
+                    " keep improving them with replace_test."
+                )
+            return (
+                "Do not announce the next step, take it: write the tests as a"
+                " ```python block and commit them with write_suite, or add one"
+                " with replace_test(name, code), and run them with submit_suite"
+                " directly in this turn."
+            )
+        self._guard_refusals += 1
+        self._announce_refusals = 0
+        empty = self._pytest_runs == 0
+        if self._guard_refusals > (_MAX_EMPTY_SESSION_REFUSALS if empty else _MAX_GUARD_REFUSALS):
+            return None
+        if empty:
+            banked = (
+                " You have a banked half-suite from a cut-off answer: call"
+                " use_backup instead of writing it again."
+                if self._backup.strip()
+                else ""
+            )
+            return (
+                "You have not submitted any test yet, so nothing was ever run"
+                " or measured: that answer ends a run with no evidence it"
+                " could have gone further. Write one test with replace_test"
+                "(name, code) and run it with submit_suite now." + banked
+            )
+        run = self._last_pytest or {}
+        outcomes: dict[str, str] = run.get("outcomes") or {}
+        failed = [name for name, status in outcomes.items() if status in {"FAILED", "ERROR"}]
+        if failed:
+            return (
+                f"{len(failed)} of your tests failed in the last pytest run"
+                f" ({', '.join(failed[:5])}). Fix them with replace_test(name,"
+                " code) and submit_suite again; if a test asserts behaviour the"
+                " module truly does not have, delete it. When everything runs"
+                " and you cannot raise the coverage further, answer without a"
+                " tool call once more to end the session."
+            )
+        return (
+            f"The last pytest run covered {run.get('percent', 0):.0f}% of the"
+            " module. If you are confident nothing more can be covered, answer"
+            " without a tool call once more to end the session; otherwise"
+            " check get_coverage_overview for the callables still uncovered and"
+            " write tests for them."
         )
 
     def _tool_budget_left(self, arguments: dict) -> str:

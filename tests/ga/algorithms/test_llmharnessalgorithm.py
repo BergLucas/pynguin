@@ -936,3 +936,85 @@ def test_use_backup_appends_and_overwrites(algorithm):
     assert "banked text" in report
     assert algorithm._suite_source == "def test_b():\n    ass"
     assert algorithm._backups_taken == 2
+
+
+def test_pytest_outcomes_parses_the_short_summary():
+    output = (
+        "collected 3 items\n\n"
+        "tests/test_mod.py .F.\n\n"
+        "========= short test summary info =========\n"
+        "PASSED tests/test_mod.py::test_a\n"
+        "FAILED tests/test_mod.py::test_b - assert 1 == 2\n"
+        "PASSED tests/test_mod.py::test_c\n"
+        "1 failed, 2 passed in 0.42s\n"
+    )
+    outcomes = harness_module._pytest_outcomes(output)
+    assert outcomes == {"test_a": "PASSED", "test_b": "FAILED", "test_c": "PASSED"}
+
+
+def test_pytest_outcomes_keeps_the_worst_status_of_a_name():
+    output = "PASSED x.py::test_a\nFAILED x.py::test_a\n"
+    assert harness_module._pytest_outcomes(output) == {"test_a": "FAILED"}
+
+
+def test_pytest_run_executes_writes_and_reports(algorithm, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_pytest", True
+    )
+    monkeypatch.setattr(config.configuration.test_case_output, "output_path", str(tmp_path))
+    monkeypatch.setattr(config.configuration, "module_name", "foo")
+    run = {"exit": 1, "percent": 42.0, "outcomes": {"test_a": "PASSED", "test_b": "FAILED"},
+           "output": "FAILED tests/.../test_b - assert 1 == 2"}
+    monkeypatch.setattr(algorithm, "_exec_pytest", lambda *_a: run)
+    algorithm._suite_source = "def test_a():\n    pass\n\ndef test_b():\n    assert 1 == 2\n"
+    report = algorithm._tool_submit_suite({})
+    assert (tmp_path / "test_foo.py").is_file()
+    assert "1 passed, 1 failed" in report
+    assert "coverage 42%" in report
+    assert "assert 1 == 2" in report
+    assert algorithm.raw_export_source == algorithm._suite_source
+    assert algorithm._pytest_runs == 1
+
+
+def test_pytest_run_empty_suite_is_refused(algorithm, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_pytest", True
+    )
+    monkeypatch.setattr(config.configuration.test_case_output, "output_path", str(tmp_path))
+    assert "suite is empty" in algorithm._tool_submit_suite({})
+
+
+def test_pytest_timeout_run_reports_a_split_hint(algorithm, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_pytest", True
+    )
+    monkeypatch.setattr(config.configuration.test_case_output, "output_path", str(tmp_path))
+    run = {"exit": 124, "percent": 0.0, "outcomes": {}, "output": ""}
+    monkeypatch.setattr(algorithm, "_exec_pytest", lambda *_a: run)
+    algorithm._suite_source = "def test_a():\n    while True:\n        pass\n"
+    report = algorithm._tool_submit_suite({})
+    assert "timeout" in report
+
+
+def test_pytest_guard_judges_the_last_run(algorithm, monkeypatch):
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_pytest", True
+    )
+    # Never submitted: an early give-up is sent back, up to the empty bound.
+    message = algorithm._finish_guard("I am done")
+    assert "not submitted any test" in message
+    for _ in range(harness_module._MAX_EMPTY_SESSION_REFUSALS - 1):
+        assert algorithm._finish_guard("done") is not None
+    assert algorithm._finish_guard("done") is None
+    # A run with failures sends the model back to fix them.
+    algorithm._guard_refusals = 0
+    algorithm._pytest_runs = 1
+    algorithm._last_pytest = {
+        "exit": 1, "percent": 40.0,
+        "outcomes": {"test_a": "FAILED"}, "output": "",
+    }
+    message = algorithm._finish_guard("done")
+    assert "1 of your tests failed" in message
+    # Past the bound, even failures do not keep the session alive.
+    algorithm._guard_refusals = harness_module._MAX_GUARD_REFUSALS + 5
+    assert algorithm._finish_guard("done") is None

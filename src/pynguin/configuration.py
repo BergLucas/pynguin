@@ -1434,6 +1434,15 @@ class LLMConfiguration:
     counting turns with tool calls and the final answer.  Bounds the agent loop
     independently of the tool-call budget."""
 
+    harness_pytest: bool = False
+    """Run the harness's ``submit_suite`` as real pytest instead of deserialisation.
+    The suite source is written to ``test_case_output.output_path`` and executed in
+    a subprocess under coverage.py (``coverage run --include <module> -m pytest``),
+    the same tools the benchmark's final score uses: fixtures, ``parametrize`` and
+    mocks all work, and the model optimises exactly the metric it is scored on.
+    The deserialiser is not involved: the exported suite is the model's source
+    verbatim (``harness_export_failing`` is irrelevant in this mode)."""
+
     harness_export_failing: bool = False
     """Also export the tests of the last ``submit_suite`` that raised, next to the
     archive's solutions.  Like the search algorithms' failing tests, they are

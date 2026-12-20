@@ -1427,6 +1427,64 @@ def _generate_and_minimize(
         _LOGGER.exception("Minimization failed: %s", ex)
 
 
+def _finalize_pytest_harness(algorithm, test_cluster: ModuleTestCluster) -> ReturnCode:
+    """Finalises a pytest-mode harness run: the suite file is already the export.
+
+    In ``large_language_model.harness_pytest`` mode every ``submit_suite`` wrote
+    the model's source verbatim to ``test_case_output.output_path`` and measured
+    it there with pytest and coverage.py, so there is nothing to minimise,
+    re-measure or re-export: re-rendering the (empty) chromosome archive would
+    only destroy the suite the model actually ran.  The statistics backend still
+    gets the run's identity variables and the coverage percent of the last
+    submit; the instrumented pipeline is skipped whole.
+
+    Args:
+        algorithm: The harness algorithm, whose ``raw_export_source`` holds the
+            last submitted suite source.
+        test_cluster: The run's test cluster (for the cluster statistics).
+
+    Returns:
+        ``OK`` when the suite holds at least one test function, else
+        ``NO_TESTS_GENERATED``.
+    """
+    source: str = algorithm.raw_export_source or ""
+    output_dir = Path(config.configuration.test_case_output.output_path).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    module_name = config.configuration.module_name
+    target_file = output_dir / f"test_{module_name.rsplit('.', 1)[-1]}.py"
+    target_file.write_text(source, encoding="utf-8")
+
+    last_run = getattr(algorithm, "_last_pytest", None) or {}
+    stat.track_output_variable(RuntimeVariable.Coverage, float(last_run.get("percent") or 0.0))
+    stat.track_output_variable(RuntimeVariable.Size, len(_test_names_in_source(source)))
+    stat.track_output_variable(RuntimeVariable.FinalSize, len(_test_names_in_source(source)))
+    _collect_miscellaneous_statistics(test_cluster)
+    if not stat.write_statistics():
+        _LOGGER.error("Failed to write statistics data")
+    if not _test_names_in_source(source):
+        return ReturnCode.NO_TESTS_GENERATED
+    return ReturnCode.OK
+
+
+def _test_names_in_source(source: str) -> list[str]:
+    """The module-level ``test_`` function names of a suite source.
+
+    Empty on a syntax error, which is the NO_TESTS case a broken final suite
+    ends in.
+    """
+    import ast  # noqa: PLC0415
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    return [
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test")
+    ]
+
+
 def finalize_generation_result(  # noqa: C901, PLR0917
     algorithm: GenerationAlgorithm,
     executor: TestCaseExecutor,
@@ -1453,6 +1511,10 @@ def finalize_generation_result(  # noqa: C901, PLR0917
     Returns:
         The result of exporting the finalized test suite.
     """
+    raw_export = getattr(algorithm, "raw_export_source", None)
+    if raw_export is not None:
+        return _finalize_pytest_harness(algorithm, test_cluster)
+
     _track_search_metrics(algorithm, generation_result, coverage_metrics)
 
     if config.configuration.algorithm in {config.Algorithm.LLM, config.Algorithm.LLM_HARNESS}:

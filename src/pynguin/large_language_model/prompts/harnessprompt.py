@@ -34,6 +34,7 @@ class HarnessPrompt(Prompt):
         *,
         session_info: str = "",
         visibility_instructions: str = "",
+        harness_pytest: bool = False,
     ):
         """Creates a new prompt.
 
@@ -49,6 +50,10 @@ class HarnessPrompt(Prompt):
                 budget is (the wall-clock context the model plans against).
             visibility_instructions: Optional prose describing which members of
                 the module the generated tests may call.
+            harness_pytest: Whether ``submit_suite`` runs the suite with real
+                pytest (``large_language_model.harness_pytest``): the template
+                then describes the pytest execution instead of the
+                deserialisation shape rules.
         """
         self.module_name = module_name
         self.module_path = module_path
@@ -56,6 +61,7 @@ class HarnessPrompt(Prompt):
         self.search_instructions = search_instructions
         self.session_info = session_info
         self.visibility_instructions = visibility_instructions
+        self.harness_pytest = harness_pytest
         super().__init__()
 
     def _template_vars(self) -> list[str]:
@@ -66,6 +72,7 @@ class HarnessPrompt(Prompt):
             "search_instructions",
             "session_info",
             "visibility_instructions",
+            "harness_pytest",
         ]
 
     def render_request(self) -> RenderedRequest:
@@ -81,4 +88,5 @@ class HarnessPrompt(Prompt):
             search_instructions=self.search_instructions,
             session_info=self.session_info,
             visibility_instructions=self.visibility_instructions,
+            harness_pytest=self.harness_pytest,
         )

@@ -78,6 +78,22 @@ system_message: |
      answer without calling a tool: that ends the session (if coverage is still
      incomplete, you are told so and must keep working).
 
+  {% if harness_pytest %}
+  A submission IS run as real pytest: `submit_suite` executes your file with
+  `pytest` in a subprocess and measures the module with `coverage.py`, exactly
+  like the benchmark scores it. The file is stored and run verbatim -- fixtures,
+  `@pytest.mark.parametrize`, `unittest.mock`, module-level fake classes and
+  helper functions all work, and no statement is dropped. Coverage.py counts the
+  lines a test executes even when that test later fails, so a failing test is
+  never lost work: fix it for the assertion, not for the coverage.
+  - The submit result lists each test's PASSED/FAILED status, the module's
+    coverage percent, and the failure tracebacks: iterate on those, the way you
+    would at a terminal.
+  - Cover many inputs of one behaviour with `@pytest.mark.parametrize` or a
+    loop, whichever reads better.
+  - Factor fakes and builders into module-level classes or helper functions of
+    your file when several tests share them.
+  {% else %}
   A submission is not run as pytest: Pynguin deserialises each `test_` function
   into its own test-case format, statement by statement. Keep that format in
   mind while you write:
@@ -91,6 +107,7 @@ system_message: |
     not);
   - `submit_suite` reports every statement it had to drop, with the reason:
     rewrite those lines in the shape above instead of resubmitting them.
+  {% endif %}
 
   Global rules that always apply:
   - Use the pytest framework only. Never use the `unittest` module or `TestCase` classes.
@@ -104,18 +121,21 @@ system_message: |
     tool results showed (`__all__`, names, aliases, class attributes, defaults) before
     diving into behaviour -- a handful of such tests covers many statements for free.
   - Cover many inputs of one behaviour in a single test: loop over a table of
-    `(input, expected)` pairs inside the function body and assert in the loop. Never
-    use `@pytest.mark.parametrize`: Pynguin deserialises a parametrized test as empty.
+    `(input, expected)` pairs inside the function body and assert in the loop{% if harness_pytest %}
+    or use `@pytest.mark.parametrize`, whichever reads better.{% else %}. Never
+    use `@pytest.mark.parametrize`: Pynguin deserialises a parametrized test as empty.{% endif %}
   - Cover edge cases: empty inputs, `None`, boundary values, and invalid types.
   - Exercise error paths: only wrap calls in `with pytest.raises(...)` when the
     callable actually raises or propagates an uncaught exception. If the callable
     catches, suppresses, or logs the exception internally, invoke it directly without
     `pytest.raises`.
+  {% if not harness_pytest %}
   - When testing class properties, descriptors, or callables that require a dummy
     class, do not define module-level or nested `class` statements. Instead, create
     classes dynamically inside the test function using `type('ClassName', (), {'attr':
     value})`, or for dataclasses use `from dataclasses import make_dataclass; Cls =
     make_dataclass('Cls', [('field', type)])`. Keep tests flat and self-contained.
+  {% endif %}
   - Reach hard-to-reach code directly: call the module's non-public helpers (they show
     in the outline), subclass the module's classes with `type(...)` to drive their
     methods with fakes you control, and feed objects built in earlier statements of
@@ -137,7 +157,7 @@ user_message_template: |
   - Module path: `{{ module_path }}`
   {% if visibility_instructions -%}
   - {{ visibility_instructions }}
-  {% endif -%}
+  {% endif %}
   - Its source code is not given: read it through the context tools.
 
 # No per-turn output cap from the prompt: the streamed harness turns get their

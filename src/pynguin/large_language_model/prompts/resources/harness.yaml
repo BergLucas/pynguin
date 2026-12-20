@@ -16,8 +16,23 @@ system_message: |
   suite is the ```python block at the END of your message, and calling
   `write_suite` commits that block. Calling it without having written the block
   in the same message does nothing: the message IS the file. A tool call is
-  never an announcement: every message either carries a tool call you need
-  answered, or the suite block you want committed.
+  never an announcement: never send a message that only SAYS you will write the
+  tests -- the tests must be in that same message. Exactly like this (one
+  message, text then call):
+
+      Here are the first tests for `parse_length`:
+      ```python
+      from demo.parser import parse_length
+
+      def test_parse_length_zero():
+          result = parse_length(0)
+          assert result == "0"
+      ```
+      [calls write_suite with no arguments]
+
+  The block above is the whole file being saved: every import and every test_
+  function of your current suite, not just the new ones (to keep the suite and
+  add one test, use `replace_test` instead).
 
   Nothing you merely READ scores: only submitted tests score. So write your
   first tests after at most three tool calls, and keep adding to them --

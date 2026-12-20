@@ -927,9 +927,12 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             code = _final_block(str(arguments.get("__answer__") or "")) or ""
         if not code.strip():
             return (
-                "write_suite: write the whole suite source (imports and test_"
-                " functions) as one ```python block at the end of your message,"
-                " then call write_suite with no arguments (or pass code=)."
+                "write_suite: nothing to commit -- your message held no"
+                " ```python block. Put the FULL suite source (imports and every"
+                " test_ function) in one ```python block at the END of THIS"
+                " message and call write_suite again, or pass the source as the"
+                " code= argument. A message that only announces the tests"
+                " commits nothing."
             )
         self._suite_source = code
         if arguments.get("run"):

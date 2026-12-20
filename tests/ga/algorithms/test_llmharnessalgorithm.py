@@ -218,7 +218,7 @@ def test_submit_suite_without_tests(algorithm):
         algorithm._suite_source = "x = 1"
         assert "no test functions" in algorithm._tool_submit_suite({})
     with _patched_deserialize(_result(test_cases=0)):
-        assert "whole suite source" in algorithm._tool_write_suite({"code": "   "})
+        assert "nothing to commit" in algorithm._tool_write_suite({"code": "   "})
 
 
 def test_submit_suite_reports_failures(algorithm):
@@ -782,7 +782,7 @@ def test_write_suite_stores_then_runs(algorithm):
     assert algorithm._suite_source == "def test_a():\n    pass\n"
     assert algorithm._unrun_edits == 1
     empty = algorithm._tool_write_suite({"code": "   "})
-    assert "whole suite source" in empty
+    assert "nothing to commit" in empty
 
 
 def test_read_suite_shows_numbered_source(algorithm):

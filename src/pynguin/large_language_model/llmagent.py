@@ -143,6 +143,22 @@ _FRESH_CONTEXT_NOTICE = (
     " something you have not probed, or call run_search."
 )
 
+# The message sent after a streamed turn cut off at the output-token cap
+# (``finish_reason=length``). The partial answer stays in the conversation as
+# the assistant message it is continuing from -- the endpoint re-prefills it,
+# so the model sees its own unfinished sentence/test and picks it up mid-word.
+# The notice keeps it from wasting the continuation on recap or apology (the
+# wording opencode's continuation uses), and drops a half-emitted tool call:
+# its arguments are truncated JSON that cannot be served, so the model must
+# re-emit it, smaller.
+_OUTPUT_LIMIT_NOTICE = (
+    "Your last response hit the output token limit and was cut off. Continue"
+    " from where it stopped: do not apologize, recap, or repeat what you"
+    " already wrote. If you were writing tests, one test per call from now"
+    " on (replace_test); if you were calling a tool, re-send that call in"
+    " full but smaller."
+)
+
 
 @dataclasses.dataclass
 class _HarnessToolState:
@@ -797,6 +813,7 @@ def _finish_record(
         record.reasoning_tokens = usage.reasoning_tokens
         record.cache_read_tokens = usage.cache_read_tokens
         record.request_seconds = usage.request_seconds
+        record.finish_reason = usage.finish_reason
         record.retries = usage.retries
         if response is not None:
             record.outcome = CallOutcome.OK
@@ -907,6 +924,30 @@ def _compact_older_tool_results(messages: list[dict], seen: set[str] | None = No
             _COMPACT_AFTER_CHARS,
             retired,
         )
+
+
+def _auto_write_call(content: str) -> list[dict]:
+    """The tool call that takes a plain answer's suite text at its word.
+
+    A model that writes its suite into an answer instead of calling a tool gets
+    it written and run as if it had called ``write_suite(code=..., run=True)``.
+
+    Args:
+        content: The plain answer holding the suite.
+
+    Returns:
+        The one-call tool list to serve.
+    """
+    return [
+        {
+            "id": "auto",
+            "type": "function",
+            "function": {
+                "name": "write_suite",
+                "arguments": json.dumps({"code": content, "run": True}),
+            },
+        }
+    ]
 
 
 def serialize_tool_calls(message: object) -> list[dict]:
@@ -1083,7 +1124,9 @@ class LLMAgent:  # noqa: PLR0904
         write_record(record)
         return response
 
-    def run_harness(
+    def run_harness(  # noqa: C901, PLR0914, PLR0915 - the agent loop: send, cut-off
+        # continuation, finish guard, tool serving and the stuck restart are the
+        # four fates of a turn, and their interleaving is the loop's semantics.
         self,
         request: RenderedRequest,
         prompt: Prompt,
@@ -1152,9 +1195,20 @@ class LLMAgent:  # noqa: PLR0904
         # the messages after that (the model's own answer excluded) are the input
         # the next record shows.
         sent_at = 0
+        llm_config = config.configuration.large_language_model
+        stream_turns = bool(llm_config.harness_stream_turns)
+        # How many turns in a row ended at the output-token cap; the continuations
+        # they get are bounded (see _OUTPUT_LIMIT_NOTICE).
+        cut_offs = 0
 
         for _turn in range(max(2, max_turns)):
-            turn_request = dataclasses.replace(request, tools=state.schemas or None)
+            turn_request = dataclasses.replace(
+                request,
+                tools=state.schemas or None,
+                max_tokens=(llm_config.harness_max_output_tokens or None)
+                if stream_turns
+                else request.max_tokens,
+            )
             record = _new_record(turn_request, prompt, purpose=CallPurpose.HARNESS.value)
             if sent_at:
                 # A persistent conversation would repeat the whole history, and the
@@ -1169,7 +1223,7 @@ class LLMAgent:  # noqa: PLR0904
             started = time.perf_counter()
             sent_at = len(messages)
             _compact_older_tool_results(messages, state.seen_context_calls)
-            message = self._send_harness_turn(turn_request, messages, usage)
+            message = self._send_harness_turn(turn_request, messages, usage, stream=stream_turns)
             if message is None:
                 self._finish_harness_turn(record, None, usage, started)
                 return content, False
@@ -1177,20 +1231,36 @@ class LLMAgent:  # noqa: PLR0904
             content = message.content or content
             record.response = message.content or ""
 
+            if stream_turns and usage.finish_reason == "length":
+                # The turn died at the output cap mid answer. Keep the partial
+                # text as the conversation's assistant message (the next call
+                # re-prefills it: the model continues its own sentence or test
+                # mid-word) but never a half-emitted tool call, whose argument
+                # JSON cannot be served; ask for the rest in smaller pieces.
+                cut_offs += 1
+                messages.append({"role": "assistant", "content": message.content or ""})
+                self._finish_harness_turn(record, record.response, usage, started)
+                if cut_offs > llm_config.harness_output_limit_continuations:
+                    _logger.warning(
+                        "The harness answer stayed truncated after %d output-limit"
+                        " continuations; treating it as the model's answer.",
+                        llm_config.harness_output_limit_continuations,
+                    )
+                    verdict = finish_guard(message.content) if finish_guard is not None else None
+                    if verdict is None:
+                        return content, True
+                    messages.append({"role": "user", "content": verdict})
+                    cut_offs = 0
+                    continue
+                messages.append({"role": "user", "content": _OUTPUT_LIMIT_NOTICE})
+                continue
+            cut_offs = 0
+
             if not calls:
-                if "```" in (message.content or "") and "submit_suite" in handlers:
+                if "```" in (message.content or "") and "write_suite" in handlers:
                     # A model that writes its suite into a plain answer instead of
-                    # calling submit_suite is taken at its word.
-                    calls = [
-                        {
-                            "id": "auto",
-                            "type": "function",
-                            "function": {
-                                "name": "submit_suite",
-                                "arguments": json.dumps({"code": message.content}),
-                            },
-                        }
-                    ]
+                    # calling a tool is taken at its word.
+                    calls = _auto_write_call(message.content)
                 else:
                     # A plain answer is the model trying to end the session; the
                     # guard either accepts that or sends it back to work.
@@ -1253,6 +1323,8 @@ class LLMAgent:  # noqa: PLR0904
         turn_request: RenderedRequest,
         messages: list[dict[str, Any]],
         usage: CallUsage,
+        *,
+        stream: bool = False,
     ) -> Any | None:
         """Sends one assistant turn of the harness conversation.
 
@@ -1260,6 +1332,7 @@ class LLMAgent:  # noqa: PLR0904
             turn_request: The request for this turn (with the tools attached).
             messages: The conversation so far.
             usage: The per-call usage the client fills in.
+            stream: Whether to stream the turn (see ``harness_stream_turns``).
 
         Returns:
             The assistant message, or None if the call failed.
@@ -1268,7 +1341,7 @@ class LLMAgent:  # noqa: PLR0904
         self._llm_logical_queries += 1
         start_time = time.time_ns()
         try:
-            message = self._client.send_turn(turn_request, messages, usage=usage)
+            message = self._client.send_turn(turn_request, messages, usage=usage, stream=stream)
         except Exception as e:  # noqa: BLE001
             _note_error(usage, e)
             _logger.error(

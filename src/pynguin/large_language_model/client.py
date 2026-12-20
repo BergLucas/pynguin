@@ -21,6 +21,7 @@ import socket
 import threading
 import time
 from itertools import starmap
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import pynguin.configuration as config
@@ -213,6 +214,94 @@ def _reasoning_tokens(usage: Any, reasoning: str) -> int:
     return (len(reasoning) + 3) // 4 if reasoning else 0
 
 
+def _chunk_text(value: Any) -> str:
+    """The text of a streamed delta field, '' when the chunk carries none."""
+    return value if isinstance(value, str) else ""
+
+
+class _StreamAccumulator:
+    """Folds the chunks of a streamed completion back into one response.
+
+    The OpenAI-compatible stream carries an answer in pieces: content and
+    reasoning text as deltas, tool calls as per-index fragments whose arguments
+    arrive in shards, and — with ``stream_options.include_usage`` — a final
+    chunk holding only the usage.  Feeding every chunk to ``feed`` lets
+    ``response`` build, at any point, an object shaped like a non-streamed
+    ``response`` (choices[0].message/finish_reason, usage): complete after the
+    stream ran to its end, and still useful after an interruption, when it
+    carries the part the model did manage to generate.
+    """
+
+    def __init__(self) -> None:
+        """Starts an empty accumulation."""
+        self.content: list[str] = []
+        self.reasoning: list[str] = []
+        self.calls: dict[int, dict[str, str]] = {}
+        self.finish_reason: str | None = None
+        self.usage: Any = None
+        self.saw_output = False
+
+    def feed(self, chunk: Any) -> None:
+        """Adds one stream chunk to the accumulation.
+
+        Args:
+            chunk: A ``ChatCompletionChunk``.
+        """
+        if getattr(chunk, "usage", None) is not None:
+            self.usage = chunk.usage
+        for choice in chunk.choices or []:
+            if choice.finish_reason:
+                self.finish_reason = choice.finish_reason
+            delta = choice.delta
+            if delta is None:
+                continue
+            text = _chunk_text(getattr(delta, "content", None))
+            thought = _chunk_text(getattr(delta, "reasoning", None))
+            if text or thought:
+                self.saw_output = True
+            self.content.append(text)
+            self.reasoning.append(thought)
+            for call in getattr(delta, "tool_calls", None) or []:
+                self.saw_output = True
+                index = getattr(call, "index", None) or 0
+                slot = self.calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                if call.id:
+                    slot["id"] = call.id
+                function = getattr(call, "function", None)
+                if function is not None:
+                    slot["name"] += _chunk_text(getattr(function, "name", None))
+                    slot["arguments"] += _chunk_text(getattr(function, "arguments", None))
+
+    def response(self) -> Any:
+        """The accumulated answer, shaped like a non-streamed completion response.
+
+        Returns:
+            An object with ``choices[0].message`` (content, reasoning,
+            tool_calls), ``choices[0].finish_reason`` and ``usage``.
+        """
+        calls = [
+            SimpleNamespace(
+                id=slot["id"] or f"call_{index}",
+                type="function",
+                function=SimpleNamespace(name=slot["name"], arguments=slot["arguments"]),
+            )
+            for index, slot in sorted(self.calls.items())
+        ]
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="".join(self.content) or None,
+                        reasoning="".join(self.reasoning) or None,
+                        tool_calls=calls or None,
+                    ),
+                    finish_reason=self.finish_reason,
+                )
+            ],
+            usage=self.usage,
+        )
+
+
 def _cached_tokens(usage: Any) -> int:
     """The prompt tokens a response's usage reports as served from the cache.
 
@@ -255,7 +344,9 @@ class LLMClient(abc.ABC):
         request: RenderedRequest,
         messages: list[dict],
         usage: CallUsage | None = None,
+        *,
         timeout: float | None = None,
+        stream: bool = False,
     ) -> Any | None:
         """Sends one turn of a tool-calling conversation.
 
@@ -265,6 +356,8 @@ class LLMClient(abc.ABC):
             usage: Optional per-call usage that the client fills in.
             timeout: Per-attempt timeout in seconds overriding the configured
                 ``request_timeout``; *None* uses the configured value.
+            stream: Whether to stream the answer; ``timeout`` then bounds the
+                silence between chunks rather than the whole generation.
 
         Returns:
             The assistant message (content and/or tool calls), or None on failure.
@@ -649,6 +742,7 @@ class OpenAIClient(LLMClient):
         message = response.choices[0].message
         content = message.content
         reasoning_tokens = _reasoning_tokens(usage, _reasoning_text(message))
+        finish_reason = getattr(response.choices[0], "finish_reason", None)
 
         has_no_code = False
         if content:
@@ -670,6 +764,8 @@ class OpenAIClient(LLMClient):
             call_usage.reasoning_tokens += reasoning_tokens
             call_usage.cache_read_tokens += cache_read_tokens
             call_usage.request_seconds += elapsed
+            if finish_reason is not None:
+                call_usage.finish_reason = finish_reason
 
         cache_enabled = getattr(
             config.configuration.large_language_model, "enable_response_caching", False
@@ -678,6 +774,67 @@ class OpenAIClient(LLMClient):
             self._cache.set(request, content)
 
         return message if return_message else content
+
+    def _send_streamed_attempt(
+        self,
+        request: RenderedRequest,
+        kwargs: dict[str, Any],
+        start_time: float,
+        usage: CallUsage | None,
+        *,
+        return_message: bool,
+    ) -> Any:
+        """Runs one streamed attempt and folds its chunks into one answer.
+
+        A stream that dies BEFORE it produced anything re-raises: nothing was
+        learned, so the caller's retry policy decides.  A stream that dies
+        AFTER partial output is not worth retrying: the endpoint was alive and
+        answering, and the conversation rather needs the part generated (a
+        cut-off turn continues from its own text), so the partial answer is
+        recorded and returned.  The reading also stops at the search deadline,
+        keeping the same promise the non-streamed clamped timeouts make.
+
+        Args:
+            request: The RenderedRequest payload.
+            kwargs: The built chat-completions arguments (sans stream flags).
+            start_time: ``time.perf_counter()`` of the attempt's start.
+            usage: The per-call usage to fill in, or None.
+            return_message: Whether to return the message, not just its content.
+
+        Returns:
+            The assistant message with ``return_message``, its content
+            otherwise.
+
+        Raises:
+            Exception: Whatever the stream raised before any output.
+        """
+        accumulator = _StreamAccumulator()
+        interrupted: Exception | None = None
+        try:
+            with self._client.chat.completions.create(**kwargs, stream=True) as stream:
+                for chunk in stream:
+                    accumulator.feed(chunk)
+                    if (left := self._time_to_deadline()) is not None and left <= 0:
+                        interrupted = TimeoutError("The search budget ended mid-stream.")
+                        break
+        except Exception as error:
+            if not accumulator.saw_output:
+                raise
+            interrupted = error
+        elapsed = time.perf_counter() - start_time
+        if interrupted is not None and not accumulator.saw_output:
+            raise interrupted
+        if interrupted is not None and usage is not None:
+            usage.error = repr(interrupted)
+            usage.timed_out = self.is_timeout_error(interrupted)
+        return self._record_response(
+            request,
+            accumulator.response(),
+            elapsed,
+            usage,
+            cache=False,
+            return_message=return_message,
+        )
 
     def _handle_retry_error(
         self,
@@ -785,7 +942,9 @@ class OpenAIClient(LLMClient):
         request: RenderedRequest,
         messages: list[dict],
         usage: CallUsage | None = None,
+        *,
         timeout: float | None = None,
+        stream: bool = False,
     ) -> Any | None:
         """Sends one turn of a tool-calling conversation.
 
@@ -796,6 +955,9 @@ class OpenAIClient(LLMClient):
             usage: Optional per-call usage that the client fills in.
             timeout: Per-attempt timeout in seconds overriding the configured
                 ``request_timeout``; *None* uses the configured value.
+            stream: Whether to stream the answer (SSE chunks folded back into
+                one message). Then ``timeout`` bounds the silence between
+                chunks, not the length of the generation.
 
         Returns:
             The assistant message (content and/or tool calls), or None on failure.
@@ -806,6 +968,7 @@ class OpenAIClient(LLMClient):
             usage=usage,
             messages=messages,
             return_message=True,
+            stream=stream,
         )
 
     def _send_impl(  # noqa: C901, PLR0914, PLR0915
@@ -816,6 +979,7 @@ class OpenAIClient(LLMClient):
         usage: CallUsage | None = None,
         messages: list[dict] | None = None,
         return_message: bool = False,
+        stream: bool = False,
     ) -> Any:
         """Sends a request, optionally as one turn of a tool-calling conversation.
 
@@ -827,6 +991,10 @@ class OpenAIClient(LLMClient):
                 request's own messages, which may then be response-cached.
             return_message: Whether to return the assistant message (with its tool
                 calls) instead of only its text content.
+            stream: Whether to stream the answer; the chunks are folded back
+                into one response, ``timeout`` then bounds the silence between
+                chunks, and a stream interrupted after it started producing
+                answers with the part generated so far.
 
         Returns:
             The response content, or the assistant message with ``return_message``,
@@ -886,6 +1054,14 @@ class OpenAIClient(LLMClient):
                     kwargs["tool_choice"] = "auto"
                 with self._lock:
                     self._endpoint_requests += 1
+                if stream:
+                    return self._send_streamed_attempt(
+                        request,
+                        kwargs,
+                        start_time,
+                        usage,
+                        return_message=return_message,
+                    )
                 response = self._client.chat.completions.create(**kwargs)
                 elapsed = time.perf_counter() - start_time
                 return self._record_response(

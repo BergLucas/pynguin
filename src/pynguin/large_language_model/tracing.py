@@ -98,6 +98,10 @@ class CallUsage:
     """Wall-clock seconds the endpoint spent answering (all retries): what
     tokens-per-second divides by; the trace's ``latency_seconds`` additionally
     covers the local work done for the call."""
+    finish_reason: str | None = None
+    """The finish reason of the last attempt's answer (``stop``, ``length``,
+    ``tool_calls``, ...), None when the client does not report one. A streamed
+    turn that hit the request's output-token cap ends with ``length``."""
     retries: int = 0
     error: str | None = None
     """The last error raised while sending the request, if any."""
@@ -130,6 +134,10 @@ class LLMCallRecord:
     request_seconds: float = 0.0
     """Seconds the endpoint spent answering this call, see
     :attr:`CallUsage.request_seconds`."""
+    finish_reason: str | None = None
+    """Why the answer ended (``stop``, ``length``, ``tool_calls``, ...); None
+    when the client sent no reason. ``length`` marks a turn cut off by the
+    output-token cap, which the harness conversation continues from."""
     retries: int = 0
     outcome: CallOutcome = CallOutcome.FAILED
     error: str | None = None

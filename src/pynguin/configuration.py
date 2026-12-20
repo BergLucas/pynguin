@@ -1407,6 +1407,29 @@ class LLMConfiguration:
     ``LLM_HARNESS`` algorithm may run, within the overall search budget."""
 
     harness_max_turns: int = 60
+
+    harness_stream_turns: bool = True
+    """Whether the ``LLM_HARNESS`` conversation streams its turns (SSE deltas
+    folded back into one message by the client).  Streaming changes what
+    ``request_timeout`` guards: with it, the per-attempt timeout bounds the
+    silence BETWEEN chunks, so a long generation that keeps producing tokens
+    is no longer killed for length -- only a stalled endpoint is. It also
+    lets a cut-off turn keep the text generated so far (see
+    ``harness_max_output_tokens``)."""
+
+    harness_max_output_tokens: int = 8192
+    """The ``max_tokens`` cap of one streamed ``LLM_HARNESS`` turn.  A turn cut
+    off by this cap answers with ``finish_reason=length`` and the conversation
+    continues it from its own partial text (up to
+    ``harness_output_limit_continuations`` continuations), so a big
+    ``write_suite`` costs several streamed turns instead of one request long
+    enough to hit ``request_timeout``. 0 sends no cap."""
+
+    harness_output_limit_continuations: int = 2
+    """How often a harness turn cut off at the output-token cap is continued
+    before the conversation treats a third cut-off as the model's answer
+    (opencode's bound too: a model that cannot finish inside two continuations
+    will not finish at all)."""
     """The maximum number of assistant turns of the ``LLM_HARNESS`` conversation,
     counting turns with tool calls and the final answer.  Bounds the agent loop
     independently of the tool-call budget."""

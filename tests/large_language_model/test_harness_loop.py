@@ -65,6 +65,9 @@ def agent():
     a copy of the conversation as it was when each turn was sent.
     """
     instance = LLMAgent.__new__(LLMAgent)
+    # The scripted turns answer non-streamed, like the pre-streaming client did;
+    # the streaming tests flip this back.
+    config.configuration.large_language_model.harness_stream_turns = False
     instance._model_name = "fake-model"
     instance._llm_calls_counter = 0
     instance._llm_calls_timer = 0
@@ -79,7 +82,7 @@ def agent():
     instance.turns = []
     instance.requests = []
 
-    def _send_turn(request, messages, usage=None):  # noqa: ARG001
+    def _send_turn(request, messages, usage=None, *, stream=False):  # noqa: ARG001
         instance.turns.append(list(messages))
         instance.requests.append(request)
         return instance.script.pop(0)
@@ -155,7 +158,8 @@ def test_conversation_serves_harness_and_context_tools(agent, toolkit, handlers)
     ]
 
 
-def test_plain_answer_with_code_is_submitted(agent, toolkit, handlers):
+def test_plain_answer_with_code_is_written_and_run(agent, toolkit, handlers):
+    handlers["write_suite"] = MagicMock(return_value="Suite written, 1 test.")
     agent.script[:] = [
         _assistant(content="```python\ndef test_f(): pass\n```"),
         _assistant(content="Done."),
@@ -163,7 +167,9 @@ def test_plain_answer_with_code_is_submitted(agent, toolkit, handlers):
     _content, finished = _run(agent, toolkit, handlers)
 
     assert finished
-    handlers["submit_suite"].assert_called_once_with({"code": "```python\ndef test_f(): pass\n```"})
+    handlers["write_suite"].assert_called_once_with(
+        {"code": "```python\ndef test_f(): pass\n```", "run": True}
+    )
 
 
 def test_plain_answer_ends_the_session_when_the_guard_accepts(agent, toolkit, handlers):
@@ -606,3 +612,93 @@ def test_compaction_lets_a_retired_result_be_fetched_again(agent, toolkit, handl
     # All three reads reached the toolkit: the re-fetch was not refused.
     assert toolkit.call.call_count == 3
     assert len(agent.turns[-1][-1]["content"]) > 1000
+
+
+def _message(content=None, tool_calls=None, finish_reason=None):
+    message = _assistant(content=content, tool_calls=tool_calls)
+    message.finish_reason = finish_reason
+    return message
+
+
+def test_an_output_cut_turn_continues_from_its_partial_text(agent, toolkit, handlers, monkeypatch):
+    # With streaming on, a turn that ended at the output cap keeps its partial
+    # text in the conversation (no tool calls) and gets the continuation notice;
+    # the next turn continues from it.
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_stream_turns", True
+    )
+    agent.script = [
+        _message(content="def test_a():\n    with pytest.er", finish_reason="length"),
+        _assistant(content="rors(): pass\n```", tool_calls=[("submit_suite", {})]),
+        _assistant(content="done"),
+    ]
+    sent = []
+
+    def _send_turn(request, messages, usage=None, *, stream=False):  # noqa: ARG001
+        sent.append(stream)
+        agent.turns.append(list(messages))
+        if usage is not None and agent.script:
+            usage.finish_reason = getattr(agent.script[0], "finish_reason", None)
+        return agent.script.pop(0)
+
+    agent._client.send_turn.side_effect = _send_turn
+    agent.turns = []
+    handlers["submit_suite"] = MagicMock(return_value="1 test runs.")
+    _content, ended = _run(agent, toolkit, handlers, finish_guard=lambda _t: None)
+    assert ended
+    assert all(sent)  # every turn streamed
+    # the continuation turn saw the partial answer + the notice, and no tool call
+    second = agent.turns[1]
+    assert second[-2]["role"] == "assistant"
+    assert "pytest.er" in second[-2]["content"]
+    assert "tool_calls" not in second[-2]
+    assert second[-1]["role"] == "user"
+    assert "output token limit" in second[-1]["content"]
+
+
+def test_output_limit_continuations_are_bounded(agent, toolkit, handlers, monkeypatch):
+    # A model that keeps hitting the cap is not continued forever: after the
+    # bound, the cut-off answer goes through the finish guard (opencode's rule).
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_stream_turns", True
+    )
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_output_limit_continuations", 1
+    )
+    agent.script = [
+        _message(content="a", finish_reason="length"),
+        _message(content="ab", finish_reason="length"),
+        _message(content="abc", finish_reason="length"),
+    ]
+    guard_results = iter([None])
+    verdicts = []
+
+    def guard(text):
+        verdicts.append(text)
+        return next(guard_results)
+
+    def _send_turn(request, messages, usage=None, *, stream=False):  # noqa: ARG001
+        nxt = agent.script[0]
+        if usage is not None:
+            usage.finish_reason = nxt.finish_reason
+        return agent.script.pop(0)
+
+    agent._client.send_turn.side_effect = _send_turn
+    _content, ended = _run(agent, toolkit, handlers, finish_guard=guard, max_turns=10)
+    # one continuation allowed: the SECOND cut-off ("ab") goes through the
+    # guard, which accepts it as the answer.
+    assert ended
+    assert verdicts == ["ab"]
+
+
+def test_streamed_turns_send_the_output_cap(agent, toolkit, handlers, monkeypatch):
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_stream_turns", True
+    )
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_max_output_tokens", 8192
+    )
+    agent.script = [_assistant(content="done")]
+    agent.requests = []
+    _run(agent, toolkit, handlers, finish_guard=lambda _t: None)
+    assert agent.requests[0].max_tokens == 8192

@@ -9,14 +9,17 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import datetime
 import logging
 import re
 import subprocess  # noqa: S404
 import sys
+import tempfile
 import time
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any
 
 import pynguin.configuration as config
 import pynguin.utils.statistics.stats as stat
@@ -763,11 +766,13 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             _harness_tool(
                 "run_python",
                 "Execute a throwaway Python snippet in the same environment as"
-                " your tests and report its stdout and traceback. Use it to"
-                " DEBUG a failing test: check the one thing its error asks"
-                " about (a signature, a return value, an exception), then fix"
-                " the test. Do not use it to explore the module before"
-                " writing: exploration banks nothing, a submitted test does.",
+                " your tests and report its stdout and traceback. If the snippet"
+                " defines test_ functions it is run under pytest instead: use"
+                " this to DEBUG a failing test -- paste the test into a probe"
+                " and read its exact pytest traceback -- or to check a risky"
+                " expectation before committing it. Do not use it to explore the"
+                " module before writing: exploration banks nothing, a submitted"
+                " test does.",
                 {
                     "code": {
                         "type": "string",
@@ -1339,7 +1344,12 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
 
         The snippet is executed in a subprocess that imports the same modules the
         tests run against; its stdout and traceback are reported so the model can
-        check API behaviour before writing a test.
+        check API behaviour before writing a test. A snippet that defines
+        ``test_`` functions is run under pytest instead of as a script: this is
+        how the agent arm iterates (edit, run, read the exact traceback), and it
+        answers the question a probe of a real test asks -- does THIS test pass,
+        with the full pytest traceback when it does not -- without the suite
+        having to survive deserialisation first.
 
         Args:
             arguments: The JSON-decoded tool arguments (``code``).
@@ -1351,9 +1361,23 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         code = self.model.extract_python_code_from_llm_output(raw if isinstance(raw, str) else "")
         if not code.strip():
             return "run_python: pass Python code to execute."
+        as_pytest = re.search(r"^def test_\w*\(", code, re.MULTILINE) is not None
+        scratch: IO[str] | None = None
         try:
+            if as_pytest:
+                # pytest only collects test_*.py, so the scratch file must be
+                # named for it.
+                scratch = tempfile.NamedTemporaryFile(  # noqa: SIM115
+                    mode="w", prefix="test_probe_", suffix=".py", delete=False, encoding="utf-8"
+                )
+                scratch.write(code)
+                scratch.close()
+                argv = [sys.executable, "-m", "pytest", "-q", "--no-header",
+                        "-p", "no:cacheprovider", scratch.name]
+            else:
+                argv = [sys.executable, "-c", code]
             proc = subprocess.run(  # noqa: S603
-                [sys.executable, "-c", code],
+                argv,
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -1363,9 +1387,13 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             return "run_python: the snippet ran for 30s without finishing (timeout)."
         except OSError as error:
             return f"run_python: could not start the probe process: {error}"
+        finally:
+            if scratch is not None:
+                with contextlib.suppress(OSError):
+                    Path(scratch.name).unlink()
         out = (proc.stdout or "").strip()
         err = (proc.stderr or "").strip()
-        parts = [f"probe exit={proc.returncode}"]
+        parts = [f"pytest exit={proc.returncode}" if as_pytest else f"probe exit={proc.returncode}"]
         if out:
             parts.append(f"stdout:\n{out[-4000:]}")
         if err:

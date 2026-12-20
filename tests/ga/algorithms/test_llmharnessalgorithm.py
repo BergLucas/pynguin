@@ -800,6 +800,25 @@ def test_run_python_reports_output_and_error(algorithm):
     assert "exit=3" in report
 
 
+def test_run_python_runs_test_snippets_under_pytest(algorithm):
+    # A snippet that defines a test_ function is collected by pytest: the model
+    # gets the real pytest verdict and traceback, the agent arm's inner loop.
+    report = algorithm._tool_run_python({"code": "def test_ok():\n    assert 1 + 1 == 2\n"})
+    assert "pytest exit=0" in report
+    assert "1 passed" in report
+    report = algorithm._tool_run_python({"code": "def test_bad():\n    assert 1 == 2\n"})
+    assert "pytest exit=1" in report
+    assert "1 failed" in report
+    assert "assert 1 == 2" in report  # the traceback names the failing assert
+
+
+def test_run_python_plain_snippet_is_not_pytest(algorithm):
+    # No test_ definition: the classic script probe, unchanged.
+    report = algorithm._tool_run_python({"code": "def helper():\n    return 1\nprint(helper())"})
+    assert "probe exit=0" in report
+    assert "stdout:\n1" in report
+
+
 def test_search_writes_tests_back_into_the_suite_source(algorithm):
     config.configuration.large_language_model.harness_search = config.Algorithm.MOSA
     solution = _archive_solution("test_evolved")

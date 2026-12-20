@@ -49,13 +49,14 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 #: Lines a ``read_module`` call returns by default, and the maximum a single call
-#: returns. Measured on the cluster: with a 400-line cap the model reads the
-#: whole module into the conversation (one session read it eight times for 45k
-#: characters), every later turn pays that prefill, and turns of 400+ seconds
-#: ate the 600 s session. 150 lines (~6k characters) forces the outline /
-#: signatures / grep workflow coding agents use: read the body around what you
-#: are about to test, not the file.
-MAX_LINES = 150
+#: returns. This matches what a coding agent's file reader gives (OpenCode's
+#: Read returns 400 lines) for a measured reason: a smaller cap makes the model
+#: walk the file with one small read per turn (r10/r11 measured a 4b ramping
+#: read_module by 50-line steps for 15 turns, dodging the repeat guard whose
+#: key is the exact arguments). The pre-cache era bound such reads because
+#: every later turn re-paid their prefill; with wave compaction (r11) the
+#: cached prefix survives them, and MAX_RESULT_CHARS still caps the answer.
+MAX_LINES = 400
 #: Each returned line is truncated to this many characters.
 MAX_LINE_LEN = 400
 #: Maximum number of symbols a single ``get_docstrings`` call resolves.
@@ -155,8 +156,14 @@ def _truncate_result(name: str, result: str) -> str:
     if cut > 0:
         head = head[:cut]
     shown = head.count("\n") + 1
-    if name in {"read_module", "get_coverage_overview", "find_symbol", "get_module_outline",
-                "get_api_signatures", "get_docstrings"}:
+    if name == "read_module":
+        # Not "read on from here": that is the sentence that taught a 4b to
+        # walk a whole file one capped read per turn. Point back at the
+        # outline instead, whose line numbers give the body of the callable.
+        how = ("read the lines of the callable you are about to test (their"
+               " numbers are in the outline), not the next chunk of the file")
+    elif name in {"get_coverage_overview", "find_symbol", "get_module_outline",
+                  "get_api_signatures", "get_docstrings"}:
         how = "call this tool again with offset set past the last entry you saw"
     else:
         how = "call this tool again for a smaller part (e.g. fewer symbols)"

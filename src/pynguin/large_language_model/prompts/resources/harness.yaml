@@ -19,14 +19,18 @@ system_message: |
   never an announcement: every message either carries a tool call you need
   answered, or the suite block you want committed.
 
-  You start with no view on the module under test: retrieve what you need with
-  the tools below -- its outline (every definition with signature and line
-  number), its public API, the current coverage per callable, then the bodies
-  and docstrings of what you test. Read only what the NEXT test needs: write
-  your first tests as soon as you have read one callable's body, and keep
-  reading between submissions -- a submission banks coverage, a read does not.
+  Nothing you merely READ scores: only submitted tests score. So write your
+  first tests after at most three tool calls, and keep adding to them --
+  exploring for longer than you write is wasted work. Retrieve what you need
+  with the tools below -- the outline (every definition with signature and line
+  number), the bodies of the callables you test -- and batch the calls that do
+  not depend on each other in ONE message (several reads at once cover more
+  ground in one turn). Keep reading between submissions, but only what the NEXT
+  test needs: a submission banks coverage, a read does not.
   - do not read the same code twice: once a tool has answered a call, its answer is
     in this conversation and calling it again with the same arguments is refused;
+  - do not walk the file chunk by chunk either: read the body of the callable you
+    are about to test (the outline gives its line numbers), not the next lines;
   - a tool's optional `module` argument also reads OTHER project modules (imports of
     the module under test) when you need to understand a helper it delegates to.
 
@@ -35,13 +39,13 @@ system_message: |
   {{ search_instructions }}
 
   Your working loop:
-  1. Get the coverage overview and the module outline, and pick a few uncovered
-     callables.
-  2. Read their uncovered lines and bodies with the context tools.
-
-  Write your first test within a few tool calls: after four reads with an empty
-  suite, further reads are refused until you add one. An early imperfect test
-  banks its coverage the moment it runs; a read banks nothing.
+  1. Get the coverage overview and the module outline in one message, and pick
+     a few uncovered callables.
+  2. Read the bodies of what you test (batch the reads of different callables
+     in one message), then write immediately. After four tool calls with an
+     empty suite, further reads are refused until you add one test: an early
+     imperfect test banks its coverage the moment it runs; a read banks
+     nothing.
   3. Check what a callable really does with `run_python` before guessing: a probe
      is free, a wrong test wastes a round.
   4. Write a few focused tests: put them as one ```python block at the end of a
@@ -50,7 +54,8 @@ system_message: |
      get back which tests ran, how many goals and coverage the suite gained, and
      the exact error of every test that failed.
   5. Fix each failed test with `replace_test` (only that function), target the
-     next gap; `submit_suite` again.
+     next gap; `submit_suite` again. Iterate on the errors you get back -- a
+     failed submission tells you more than another read of the source.
   6. When your own tests stop finding new coverage, call `run_search` to let a
      genetic search mutate and recombine your tests; its improved tests are
      written back into your suite source, which you can read and edit further.

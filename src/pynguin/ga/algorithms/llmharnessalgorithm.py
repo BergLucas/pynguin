@@ -38,6 +38,7 @@ from pynguin.large_language_model.llmtestcasehandler import (
 from pynguin.large_language_model.parsing.deserializer import (
     ParseStatus,
     deserialize_code_to_testcases,
+    format_statement_drops,
 )
 from pynguin.large_language_model.prompts.harnessprompt import HarnessPrompt
 from pynguin.large_language_model.tools import ModuleContextTools
@@ -633,7 +634,9 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 "Run your stored test suite: Pynguin deserialises the current"
                 " suite source, executes every test, records the working ones and"
                 " reports how many goals and how much coverage the suite now"
-                " reaches, plus the exact error of every test that failed. Write"
+                " reaches, plus the exact error of every test that failed and"
+                " every statement deserialisation dropped with its reason (fix"
+                " those shapes: a dropped statement earns no coverage). Write"
                 " or change the source first (write_suite, replace_test, `edit`);"
                 " submit again after every few edits: only submitted tests"
                 " survive the session's deadline.",
@@ -1059,6 +1062,9 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         note = _empty_tests_note(python_code, len(result.test_cases))
         if note:
             parts.append(note)
+        drop_feedback = format_statement_drops(result.statement_drops)
+        if drop_feedback:
+            parts.append(drop_feedback)
         parts.append(self._coverage_summary())
         if self._last_failures:
             parts.append(

@@ -58,6 +58,20 @@ system_message: |
      answer without calling a tool: that ends the session (if coverage is still
      incomplete, you are told so and must keep working).
 
+  A submission is not run as pytest: Pynguin deserialises each `test_` function
+  into its own test-case format, statement by statement. Keep that format in
+  mind while you write:
+  - what survives is a flat sequence of simple statements -- imports, one call
+    per line as `name = <SUT expression>`, bare calls, asserts, and
+    `for`/`with`/`if`/`try`/`while` blocks whose names were all bound earlier
+    in the same test;
+  - a statement whose name was never assigned earlier is dropped, so every
+    value you use must come from an earlier `name = ...` line of the same
+    function (module-level helpers are copied in, other functions' locals are
+    not);
+  - `submit_suite` reports every statement it had to drop, with the reason:
+    rewrite those lines in the shape above instead of resubmitting them.
+
   Global rules that always apply:
   - Use the pytest framework only. Never use the `unittest` module or `TestCase` classes.
   - Produce code that runs as-is: correct imports, no undefined names, no pseudo-code,

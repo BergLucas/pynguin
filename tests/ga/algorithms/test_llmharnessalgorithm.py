@@ -92,6 +92,7 @@ def _result(
     status: ParseStatus = ParseStatus.OK,
     test_cases: int = 2,
     test_names: list[str] | None = None,
+    statement_drops: dict[str, list[str]] | None = None,
 ) -> DeserializationResult:
     return DeserializationResult(
         test_cases=[MagicMock() for _ in range(test_cases)],
@@ -100,6 +101,7 @@ def _result(
         test_names=test_names if test_names is not None else [
             f"test_{i}" for i in range(test_cases)
         ],
+        statement_drops=statement_drops or {},
     )
 
 
@@ -567,6 +569,30 @@ def test_submit_suite_warns_about_gutted_tests(algorithm):
         report = algorithm._tool_write_suite({"code": code, "run": True})
     assert "deserialised to nothing" in report
     assert "test_p" in report
+
+
+def test_submit_suite_reports_dropped_statements(algorithm):
+    with (
+        _patched_deserialize(
+            _result(statement_drops={"test_0": ["dropped: q = missing() (unknown: missing)"]})
+        ),
+        patch.object(algorithm, "_refresh_coverage_snapshot"),
+        patch.object(harness_module, "TestCaseChromosome", MagicMock(spec=tcc.TestCaseChromosome)),
+    ):
+        report = algorithm._tool_write_suite({"code": "def test_0(): pass", "run": True})
+    assert "test_0: dropped: q = missing()" in report
+    # The shape rules ride along so the model can rewrite what went.
+    assert "name = " in report
+
+
+def test_submit_suite_silent_without_drops(algorithm):
+    with (
+        _patched_deserialize(_result()),
+        patch.object(algorithm, "_refresh_coverage_snapshot"),
+        patch.object(harness_module, "TestCaseChromosome", MagicMock(spec=tcc.TestCaseChromosome)),
+    ):
+        report = algorithm._tool_write_suite({"code": "def test_0(): pass", "run": True})
+    assert "dropped" not in report
 
 
 def _submitted_chromosome(*, covered: bool, exception: bool = False) -> MagicMock:

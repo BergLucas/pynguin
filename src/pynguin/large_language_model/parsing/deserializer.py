@@ -102,6 +102,9 @@ class FunctionDeserialization:
 
     test_case: tc.TestCase
     counts: collections.Counter[Disposition]
+    #: Human-readable lines naming each dropped statement of this function and
+    #: why (see :attr:`DeserializationResult.statement_drops`).
+    drops: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -122,6 +125,11 @@ class DeserializationResult:
     #: same order as ``test_cases``. Lets the harness's submit result name the
     #: tests the model wrote instead of numbering them positionally.
     test_names: list[str] = dataclasses.field(default_factory=list)
+    #: Per test function (by source name, kept or dropped), the statements the
+    #: deserialiser dropped and why: ``["dropped: <snippet> (unknown: x)",
+    #: "unsupported: <snippet>", ...]``. Feedback for the harness's submit
+    #: result, so a suite that ran but lost statements learns what to rewrite.
+    statement_drops: dict[str, list[str]] = dataclasses.field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -1224,6 +1232,47 @@ class _FunctionDeserializationState:
     last_index_for_name: dict[str, int] = dataclasses.field(default_factory=dict)
     bound_types_by_orig: dict[str, type | None] = dataclasses.field(default_factory=dict)
     imported_bindings: dict[str, ImportedBinding] = dataclasses.field(default_factory=dict)
+    #: One line per statement dropped while deserializing this function: the
+    #: statement's source and why it went (for the harness's submit result).
+    drops: list[str] = dataclasses.field(default_factory=list)
+
+
+# How many drop lines one function reports at most: the harness's submit result
+# quotes them back to the model, and a runaway test must not flood the answer.
+_MAX_DROP_LINES = 8
+
+
+def _drop_snippet(node: cst.CSTNode, limit: int = 90) -> str:
+    """The source of a dropped statement, one line, cut at ``limit`` characters."""
+    try:
+        if not isinstance(node, cst.BaseStatement):
+            node = cst.SimpleStatementLine(body=[node])
+        code = cst.Module(body=[node]).code
+    except Exception:  # noqa: BLE001 - a snippet is best-effort feedback
+        return type(node).__name__
+    flat = " ".join(code.split())
+    return flat if len(flat) <= limit else f"{flat[:limit]}..."
+
+
+def _record_drop(
+    state: _FunctionDeserializationState, node: cst.CSTNode, reason: str, missing: Any = ()
+) -> None:
+    """Notes one dropped statement for the feedback of the harness's submit result.
+
+    Args:
+        state: The per-function state whose drop list to append to.
+        node: The statement that was dropped.
+        reason: Why it went (``dropped``: a name out of scope, ``unsupported``:
+            a shape the deserialiser does not model).
+        missing: The names that were out of scope, if that was the reason.
+
+    Returns:
+        None.
+    """
+    if len(state.drops) >= _MAX_DROP_LINES:
+        return
+    names = f" (unknown: {', '.join(sorted(missing))})" if missing else ""
+    state.drops.append(f"{reason}: {_drop_snippet(node)}{names}")
 
 
 class CstStatementDeserializer:
@@ -1540,6 +1589,7 @@ class CstStatementDeserializer:
 
         names = _RootNameCollector.collect(small)
         if not names <= state.known:
+            _record_drop(state, small, "dropped", names - state.known)
             return Disposition.ASSERTION_DROPPED
 
         assert_node = cst.SimpleStatementLine(body=[small])
@@ -1590,6 +1640,7 @@ class CstStatementDeserializer:
             # required in scope here.
             reads |= _target_names(small.target)
         if not (reads - bound) <= state.known:
+            _record_drop(state, node, "dropped", (reads - bound) - state.known)
             return Disposition.DROPPED_UNKNOWN_NAMES
         if state.rename_map:
             renamed = node.visit(_LocalRenamer(state.rename_map))
@@ -1625,12 +1676,14 @@ class CstStatementDeserializer:
             small, state.bound_types_by_orig, state.imported_bindings
         )
         if admitted is None:
+            _record_drop(state, small, "unsupported")
             return Disposition.DROPPED_UNSUPPORTED_SHAPE
         node, bound_var, bound_type, accessible, is_uninterpreted = admitted
         names = _RootNameCollector.collect(node)
         if bound_var is not None:
             names.discard(bound_var)
         if not names <= state.known:
+            _record_drop(state, node, "dropped", names - state.known)
             return Disposition.DROPPED_UNKNOWN_NAMES
 
         new_bound = None
@@ -1690,6 +1743,7 @@ class CstStatementDeserializer:
         internal = _BlockBindingCollector.collect(line)
         external = reads - internal
         if not external <= state.known:
+            _record_drop(state, line, "dropped", external - state.known)
             return Disposition.DROPPED_UNKNOWN_NAMES
 
         bound_var: str | None = None
@@ -1889,13 +1943,62 @@ class CstStatementDeserializer:
         for line in normalized.body:
             self._process_line(line, state, counts)
 
-        return FunctionDeserialization(state.testcase, counts)
+        return FunctionDeserialization(state.testcase, counts, list(state.drops))
 
 
 def _format_counts(counts: collections.Counter[Disposition]) -> str:
     """Render non-zero dispositions as a compact ``key=n`` summary."""
     non_zero = sorted((d.value, n) for d, n in counts.items() if n)
     return ", ".join(f"{name}={n}" for name, n in non_zero) or "no statements"
+
+
+# The shape feedback that goes with every non-empty drop report: what a test
+# must look like for the deserialiser to keep it (see _tool_submit_suite's
+# schema and the system prompt for the full rules).
+_SHAPE_RULES = (
+    "Pynguin keeps a test as a sequence of simple statements: imports,"
+    " `name = <expression>` lines (the calls happen here), bare calls, asserts,"
+    " and `for`/`with`/`if`/`try`/`while` blocks whose every external name was"
+    " already bound earlier in the same test. A `dropped:` line went because"
+    " one of its names was never assigned: put the missing call on its own"
+    " `name = ...` line before this one. An `unsupported:` shape cannot be"
+    " represented at all (`raise`, `return`, or a bare string): delete it or"
+    " express the same check with a plain call plus an assert."
+)
+
+
+def format_statement_drops(statement_drops: dict[str, list[str]], limit: int = 12) -> str:
+    """Render dropped statements as feedback for the model (the submit result).
+
+    Args:
+        statement_drops: :attr:`DeserializationResult.statement_drops`.
+
+        limit: How many drop lines to quote at most.
+
+    Returns:
+        The feedback block, or '' when nothing was dropped.
+    """
+    if not statement_drops:
+        return ""
+    lines = []
+    total = 0
+    for name, drop_lines in statement_drops.items():
+        for line in drop_lines:
+            total += 1
+            if len(lines) < limit:
+                lines.append(f"- {name}: {line}")
+    if total > len(lines):
+        lines.append(f"- ... {total - len(lines)} more drops")
+    return "\n".join(
+        [
+            "Deserialisation dropped these statements, so they did not run and",
+            "earned no coverage. Rewrite each one to keep its calls in a form",
+            "Pynguin can serialise:",
+            *lines,
+            "",
+            _SHAPE_RULES,
+        ]
+    )
 
 
 def _parse_module_level_imports(
@@ -2026,6 +2129,7 @@ def deserialize_code_to_testcases(
     deserializer = CstStatementDeserializer(test_cluster, create_assertions=create_assertions)
     test_cases: list[tc.TestCase] = []
     test_names: list[str] = []
+    statement_drops: dict[str, list[str]] = {}
     counts: collections.Counter[Disposition] = collections.Counter()
 
     for stmt_ in module.body:
@@ -2037,6 +2141,8 @@ def deserialize_code_to_testcases(
             stmt_, module_level_imports=module_level_imports
         )
         counts.update(function_result.counts)
+        if function_result.drops:
+            statement_drops[stmt_.name.value] = function_result.drops
         testcase = function_result.test_case
         if testcase.size() == 0:
             logger.debug(
@@ -2063,4 +2169,5 @@ def deserialize_code_to_testcases(
         import_names_repaired=deserializer.import_names_repaired,
         import_names_dropped=deserializer.import_names_dropped,
         external_imports=all_external_imports,
+        statement_drops=statement_drops,
     )

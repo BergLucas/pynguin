@@ -23,6 +23,7 @@ from pynguin.assertion.assertion import (
     IsInstanceAssertion,
     ObjectAssertion,
 )
+from pynguin.large_language_model.parsing import deserializer as llm_deserializer
 from pynguin.large_language_model.parsing.deserializer import (
     CstStatementDeserializer,
     Disposition,
@@ -30,6 +31,7 @@ from pynguin.large_language_model.parsing.deserializer import (
     RelativeImportNormalizer,
     _RootNameCollector,  # noqa: PLC2701
     deserialize_code_to_testcases,
+    format_statement_drops,
     get_package_anchor,
     normalize_sut_references,
     parse_assertion,
@@ -2004,3 +2006,66 @@ def test_unpack_unknown():
     result = _deserialize_function(code, test_cluster)
     assert result.counts == Counter({Disposition.DROPPED_UNKNOWN_NAMES: 1})
     assert result.test_case.size() == 0
+
+
+# ---------------------------------------------------------------------------
+# Drop feedback: the harness's submit result tells the model what went
+# ---------------------------------------------------------------------------
+
+
+def test_drop_report_names_the_unknown_name_of_a_dropped_statement(test_cluster):
+    code = """
+def test_unpack_unknown():
+    q, r = undefined_function()
+"""
+    result = _deserialize_function(code, test_cluster)
+    assert len(result.drops) == 1
+    assert result.drops[0].startswith("dropped:")
+    assert "undefined_function" in result.drops[0]
+    assert "q, r = undefined_function()" in result.drops[0]
+
+
+def test_drop_report_marks_an_unsupported_shape(test_cluster):
+    code = """
+def test_raise():
+    raise ValueError("x")
+"""
+    result = _deserialize_function(code, test_cluster)
+    assert result.drops, result.counts
+    assert any(line.startswith("unsupported:") for line in result.drops), result.drops
+
+
+def test_drop_report_is_bounded_per_function(test_cluster):
+    body = "\n".join(f"    a{n} = undefined{n}()" for n in range(30))
+    code = f"def test_flood():\n{body}\n"
+    result = _deserialize_function(code, test_cluster)
+    assert len(result.drops) == llm_deserializer._MAX_DROP_LINES
+
+
+def test_statement_drops_are_grouped_by_test_name(test_cluster):
+    code = """
+def test_first():
+    a = 1
+
+def test_second():
+    q = undefined_thing()
+"""
+    result = deserialize_code_to_testcases(code, test_cluster)
+    assert set(result.statement_drops) == {"test_second"}
+    assert "undefined_thing" in result.statement_drops["test_second"][0]
+
+
+def test_format_statement_drops_empty_is_silent():
+    assert not format_statement_drops({})
+
+
+def test_format_statement_drops_quotes_lines_and_shape_rules():
+    text = format_statement_drops({"test_a": ["dropped: q = f() (unknown: f)"]})
+    assert "test_a: dropped: q = f()" in text
+    assert "deserialisation dropped" in text.lower()
+    # The shape rules tell the model how to rewrite what went.
+    assert "name = " in text
+    # The cap holds: 30 drops become 12 quoted lines plus one counter line.
+    many = format_statement_drops({"t": [f"dropped: s{n}" for n in range(30)]})
+    assert many.count("\n- t:") == 12
+    assert "18 more drops" in many

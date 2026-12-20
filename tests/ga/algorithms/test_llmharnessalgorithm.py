@@ -115,6 +115,7 @@ def test_search_tool_offered_only_with_config(algorithm):
     assert names == [
         "submit_suite",
         "write_suite",
+        "use_backup",
         "read_suite",
         "replace_test",
         "edit",
@@ -130,6 +131,7 @@ def test_search_tool_offered_only_with_config(algorithm):
         "submit_suite",
         "run_search",
         "write_suite",
+        "use_backup",
         "read_suite",
         "replace_test",
         "edit",
@@ -837,3 +839,55 @@ def test_finalize_skips_empty_failing_tests(algorithm, monkeypatch):
     algorithm._last_failures = [empty]
     suite = algorithm._finalize_generation()
     assert suite.size() == 0
+
+
+def test_final_block_only_a_block_at_the_end():
+    final = harness_module._final_block
+    assert final("text\n```python\ndef test_a(): pass\n```") == "def test_a(): pass\n"
+    assert final("```py\ncode\n```") == "code\n"
+    # A block the model comments on after was illustrative, not a suite.
+    assert final("```python\ndef test_a(): pass\n```\nThis covers the branch.") is None
+    # An open block is a stream cut off mid generation: its text counts.
+    assert final("prose\n```python\ndef test_a():\n    re") == "def test_a():\n    re"
+    assert final("no block here") is None
+    # Only the LAST block commits.
+    assert final("```python\nold\n```\nmid\n```python\nnew\n```") == "new\n"
+
+
+def test_write_suite_commits_the_answer_block(algorithm):
+    # Commit mode: no code argument, the suite is the answer's last block.
+    algorithm._suite_source = "def test_old():\n    pass\n"
+    report = algorithm._tool_write_suite({
+        "__answer__": "Here is the suite:\n```python\ndef test_a():\n    assert 1\n```"
+    })
+    assert "1 test functions" in report
+    assert algorithm._suite_source == "def test_a():\n    assert 1\n"
+
+
+def test_write_suite_commit_without_block_is_refused(algorithm):
+    algorithm._suite_source = "def test_a():\n    pass\n"
+    report = algorithm._tool_write_suite({"__answer__": "I will write the tests now."})
+    assert "write_suite" in report
+    # Nothing was overwritten by the prose.
+    assert algorithm._suite_source == "def test_a():\n    pass\n"
+
+
+def test_backup_is_banked_from_a_cut_off_block(algorithm):
+    assert not algorithm._bank_backup("thinking about the module...")
+    assert not algorithm._backup
+    assert algorithm._bank_backup("```python\ndef test_a():\n    ass")
+    assert algorithm._backup == "def test_a():\n    ass"
+    assert algorithm._backups_banked == 1
+
+
+def test_use_backup_appends_and_overwrites(algorithm):
+    assert "nothing is banked" in algorithm._tool_use_backup({})
+    algorithm._bank_backup("```python\ndef test_b():\n    ass")
+    algorithm._suite_source = "def test_a():\n    pass\n"
+    report = algorithm._tool_use_backup({})
+    assert "appended" in report
+    assert algorithm._suite_source == "def test_a():\n    pass\n\ndef test_b():\n    ass\n"
+    report = algorithm._tool_use_backup({"mode": "overwrite"})
+    assert "banked text" in report
+    assert algorithm._suite_source == "def test_b():\n    ass"
+    assert algorithm._backups_taken == 2

@@ -335,6 +335,45 @@ def _render_archive_source(solutions: Iterable[Any]) -> str:
     return f"{header}\n\n" + "\n\n".join(bodies) if header else "\n\n".join(bodies)
 
 
+_BLOCK_FENCE = re.compile(r"^[ \t]*```[ \t]*[A-Za-z0-9_+-]*[ \t]*$", re.MULTILINE)
+
+
+def _final_block(text: str) -> str | None:
+    """The last fenced code block of an answer, when nothing follows it.
+
+    The harness writes suites from the answer's prose (``write_suite`` commits
+    what the model just wrote), so a block only counts as the suite when it is
+    the LAST thing in the answer: a block the model then comments on was
+    illustrative, not meant to be stored.  A block left OPEN is the answer of
+    a stream cut off mid generation: its text is what the model was writing,
+    so it counts too (the banked half-suite, see ``use_backup``).
+
+    Args:
+        text: The text of an assistant answer.
+
+    Returns:
+        The last block's text (possibly truncated), or None when the answer
+        holds no block at its end.
+    """
+    closed: tuple[str, int] | None = None
+    open_body: str | None = None
+    inside = False
+    body_start = 0
+    for fence in _BLOCK_FENCE.finditer(text):
+        if inside:
+            closed = (text[body_start : fence.start()], fence.end())
+        else:
+            body_start = text.find("\n", fence.start()) + 1
+        inside = not inside
+    if inside:
+        open_body = text[body_start:]
+    if open_body is not None:
+        return open_body or None
+    if closed is None or text[closed[1] :].strip():
+        return None
+    return closed[0] or None
+
+
 def _harness_tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
     """Builds an OpenAI function-calling schema for one harness tool.
 
@@ -445,6 +484,11 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         # work on. It is only deserialised and executed by submit_suite, and it
         # is re-rendered from the archive after a search.
         self._suite_source = ""
+        # The text of the model's last answer that was cut off mid suite block
+        # (output cap or dead stream), offered back through ``use_backup``.
+        self._backup = ""
+        self._backups_banked = 0
+        self._backups_taken = 0
         # The time.monotonic point the search budget runs out at (None: no cap).
         self._deadline: float | None = None
 
@@ -526,6 +570,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         handlers: dict[str, Any] = {
             "submit_suite": self._tool_submit_suite,
             "write_suite": self._tool_write_suite,
+            "use_backup": self._tool_use_backup,
             "read_suite": self._tool_read_suite,
             "replace_test": self._tool_replace_test,
             "edit": self._tool_edit,
@@ -549,6 +594,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             finish_guard=self._finish_guard,
             max_turns=llm_config.harness_max_turns,
             suite_is_empty=lambda: not self._suite_source.strip(),
+            on_truncated_output=self._bank_backup,
         )
 
     # ------------------------------------------------------------------
@@ -575,9 +621,10 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         """The OpenAI schemas of the harness tools for the current configuration.
 
         Returns:
-            ``submit_suite``, the edit tools (``write_suite``, ``replace_test``,
-            ``edit``, ``read_suite``), ``run_python``, ``budget_left``, plus
-            ``run_search`` when ``large_language_model.harness_search`` is set.
+            ``submit_suite``, the edit tools (``write_suite``, ``use_backup``,
+            ``replace_test``, ``edit``, ``read_suite``), ``run_python``,
+            ``budget_left``, plus ``run_search`` when
+            ``large_language_model.harness_search`` is set.
         """
         llm_config = config.configuration.large_language_model
         schemas = [
@@ -595,20 +642,14 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             ),
             _harness_tool(
                 "write_suite",
-                "Write your whole test suite in one call: the imports and every"
-                " test_ function, as one Python source file. This overwrites"
-                " your suite (prefer replace_test or `edit` to change one test"
-                " of an existing suite). The source is stored, not run: call"
-                " submit_suite to measure it, or pass run=true to write and run"
-                " in one call.",
+                "Commit the test suite you wrote in your message: end this"
+                " message with one ```python block holding the whole suite (the"
+                " imports and every test_ function) and call write_suite with no"
+                " arguments. This overwrites your suite with that block (prefer"
+                " replace_test or `edit` to change one test of an existing"
+                " suite). The source is stored, not run: call submit_suite to"
+                " measure it, or pass run=true to write and run in one call.",
                 {
-                    "code": {
-                        "type": "string",
-                        "description": (
-                            "The full suite source (imports and test_ functions),"
-                            " inside a ```python block or plain code."
-                        ),
-                    },
                     "run": {
                         "type": "boolean",
                         "description": (
@@ -616,9 +657,28 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                             " and answers with its coverage report; the default"
                             " false only stores it."
                         ),
-                    },
+                    }
                 },
-                ["code"],
+                [],
+            ),
+            _harness_tool(
+                "use_backup",
+                "Take the suite text Pynguin banked when your last answer was"
+                " cut off at the output limit, instead of writing it again: with"
+                " mode='append' (default) it joins your current suite, with"
+                " mode='overwrite' it replaces it. The text may end mid"
+                " statement: fix that with `edit`, then submit_suite.",
+                {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["append", "overwrite"],
+                        "description": (
+                            "How the banked text joins your suite; default"
+                            " append."
+                        ),
+                    }
+                },
+                [],
             ),
             _harness_tool(
                 "read_suite",
@@ -776,13 +836,15 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         """
         lines = [
             "Harness tools: Pynguin runs them and answers in this conversation (see"
-            " their schemas). Your test suite is a source file you own: create it"
-            " with `write_suite` (the whole file at once, `run=true` to measure it"
-            " right away), change one test of it with `replace_test` or `edit`,"
+            " their schemas). Your test suite is a source file you own: write it as"
+            " a ```python block at the end of a message and commit it with"
+            " `write_suite` (no arguments; `run=true` measures it right away),"
+            " change one test of it with `replace_test` or `edit`,"
             " and run it with `submit_suite`. Rules that govern them:",
             "- Do the work with tool calls, not with prose: describing the tests"
-            " you plan to write does nothing, write them directly into the"
-            " `write_suite(code=...)` or `replace_test(name=..., code=...)` call.",
+            " you plan to write does nothing, write them as a ```python block and"
+            " commit them with `write_suite`, or add one with"
+            " `replace_test(name=..., code=...)`, in this turn.",
             "- Use `run_python(code=...)` to DEBUG, not to explore: it runs a"
             " throwaway snippet and shows its output and traceback, so use it"
             " when a test fails and you cannot tell from the error what the"
@@ -827,26 +889,39 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         return self._run_suite()
 
     def _tool_write_suite(self, arguments: dict) -> str:
-        """Runs the ``write_suite`` tool: store the whole suite source in one call.
+        """Runs the ``write_suite`` tool: commit the whole suite source in one call.
 
         The suite-level counterpart of ``replace_test`` (one function): one call
         replaces the entire source, the way an agent writes a whole file. The
-        source is only stored, so a model that writes a broken file learns it
-        from the next ``submit_suite`` rather than from a refusal here; with
-        ``run`` it gets that measurement immediately (write + run in one turn).
+        suite travels in the answer's prose (a ```python block ending the
+        message) and this call commits it, so a long suite costs generation
+        tokens once, not twice; an explicit ``code`` argument still works (it
+        is what a plain answer's suite is routed through). The source is only
+        stored, so a model that writes a broken file learns it from the next
+        ``submit_suite`` rather than from a refusal here; with ``run`` it gets
+        that measurement immediately (write + run in one turn).
 
         Args:
-            arguments: The JSON-decoded tool arguments (``code``, optional ``run``).
+            arguments: The JSON-decoded tool arguments: optional ``code``,
+                optional ``run``, and the answer text the loop injects under
+                ``__answer__`` (see :meth:`_HarnessToolState.serve`).
 
         Returns:
             The result message for the model, the submit report when ``run``.
         """
         raw = arguments.get("code")
-        code = self.model.extract_python_code_from_llm_output(raw if isinstance(raw, str) else "")
+        if isinstance(raw, str) and raw.strip():
+            code = self.model.extract_python_code_from_llm_output(raw)
+        else:
+            # Commit mode: the suite is the last block of the answer, kept as
+            # written -- a cut-off block is stored too, its parse error is the
+            # feedback that tells the model where to continue.
+            code = _final_block(str(arguments.get("__answer__") or "")) or ""
         if not code.strip():
             return (
-                "write_suite: `code` must hold the whole suite source (imports"
-                " and test_ functions)."
+                "write_suite: write the whole suite source (imports and test_"
+                " functions) as one ```python block at the end of your message,"
+                " then call write_suite with no arguments (or pass code=)."
             )
         self._suite_source = code
         if arguments.get("run"):
@@ -855,6 +930,71 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             f"write_suite: your suite source now holds"
             f" {len(_test_function_names(code))} test functions. Call"
             " submit_suite to run them."
+        )
+
+    def _bank_backup(self, text: str) -> bool:
+        """Keeps the suite text of an answer that was cut off mid generation.
+
+        Called by the agent loop when a streamed turn ended at the output cap
+        (or on a dead stream) with the partial answer: when it ends with a code
+        block -- one the model was still writing -- the block text is banked as
+        the backup, offered back through ``use_backup``. Prose-only cut-offs
+        bank nothing: there is no suite in them.
+
+        Args:
+            text: The partial answer text.
+
+        Returns:
+            True if a block was banked (the loop then says so in its notice).
+        """
+        block = _final_block(text or "")
+        if not block or not block.strip():
+            return False
+        self._backup = block
+        self._backups_banked += 1
+        return True
+
+    def _tool_use_backup(self, arguments: dict) -> str:
+        """Runs the ``use_backup`` tool: take the text banked from a cut-off answer.
+
+        Plain string concatenation, no parsing: the banked text may end mid
+        statement, and the model fixing that half-written test with ``edit``
+        is cheaper than regenerating the whole block.
+
+        Args:
+            arguments: The JSON-decoded tool arguments (``mode``: ``append``
+                onto the current suite, the default, or ``overwrite``).
+
+        Returns:
+            The result message for the model.
+        """
+        if not self._backup.strip():
+            return (
+                "use_backup: nothing is banked. The backup holds the suite text"
+                " of an answer cut off at the output limit; keep writing instead."
+            )
+        mode = str(arguments.get("mode") or "append").strip().lower()
+        self._backups_taken += 1
+        if mode == "overwrite":
+            self._suite_source = self._backup
+            total = len(_test_function_names(self._suite_source))
+            return self._measured_later(
+                f"use_backup: your suite source is now the banked text"
+                f" ({len(self._backup.splitlines())} lines,"
+                f" {total} test functions). Fix its cut-off end with `edit`,"
+                " then call submit_suite to run it."
+            )
+        joiner = (
+            ""
+            if not self._suite_source or self._suite_source.endswith("\n\n")
+            else ("\n" if self._suite_source.endswith("\n") else "\n\n")
+        )
+        self._suite_source = f"{self._suite_source}{joiner}{self._backup.strip()}\n"
+        total = len(_test_function_names(self._suite_source))
+        return self._measured_later(
+            f"use_backup: the banked text is appended to your suite"
+            f" ({total} test functions). Fix its cut-off end with `edit`,"
+            " then call submit_suite to run it."
         )
 
     def _run_suite(self) -> str:
@@ -1359,9 +1499,10 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                     " improving it with replace_test."
                 )
             return (
-                "Do not announce the next step, take it: write the tests with"
-                " write_suite(code) or replace_test(name, code) and run them"
-                " with submit_suite directly in this turn."
+                "Do not announce the next step, take it: write the tests as a"
+                " ```python block and commit them with write_suite, or add one"
+                " with replace_test(name, code), and run them with submit_suite"
+                " directly in this turn."
             )
         self._guard_refusals += 1
         self._announce_refusals = 0
@@ -1379,13 +1520,19 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         if self._guard_refusals > (_MAX_EMPTY_SESSION_REFUSALS if empty else _MAX_GUARD_REFUSALS):
             return None
         if empty:
+            banked = (
+                " You have a banked half-suite from a cut-off answer: call"
+                " use_backup instead of writing it again."
+                if self._backup.strip()
+                else ""
+            )
             return (
                 "You have not submitted any test yet, so the suite is empty and"
                 " nothing is covered: that answer ends a run with no evidence"
                 " it could have gone further. Start small: write one test for"
                 " one uncovered callable you already read with replace_test"
                 "(name, code), then run it with submit_suite and continue from"
-                " what it reported."
+                f" what it reported.{banked}"
             )
         pending = len(_test_function_names(self._suite_source))
         unrun = (

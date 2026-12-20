@@ -122,6 +122,7 @@ def _run(
     finish_guard=None,
     max_turns=10,
     suite_is_empty=None,
+    on_truncated_output=None,
 ):
     return agent.run_harness(
         _request(),
@@ -132,6 +133,7 @@ def _run(
         finish_guard=finish_guard,
         max_turns=max_turns,
         suite_is_empty=suite_is_empty,
+        on_truncated_output=on_truncated_output,
     )
 
 
@@ -702,3 +704,89 @@ def test_streamed_turns_send_the_output_cap(agent, toolkit, handlers, monkeypatc
     agent.requests = []
     _run(agent, toolkit, handlers, finish_guard=lambda _t: None)
     assert agent.requests[0].max_tokens == 8192
+
+
+def test_a_cut_off_block_is_offered_through_the_backup(agent, toolkit, handlers, monkeypatch):
+    # When the algorithm banks the cut-off text, the notice points at use_backup.
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", True)
+    agent.script = [
+        _message(content="```python\ndef test_a():\n    ass", finish_reason="length"),
+        _assistant(content="done"),
+    ]
+    banked = []
+
+    def on_truncated(text):
+        banked.append(text)
+        return True
+
+    def _send_turn(request, messages, usage=None, *, stream=False):  # noqa: ARG001
+        agent.turns.append(list(messages))
+        message = agent.script[0]
+        if usage is not None:
+            usage.finish_reason = getattr(message, "finish_reason", None)
+        return agent.script.pop(0)
+
+    agent._client.send_turn.side_effect = _send_turn
+    _content, ended = _run(
+        agent,
+        toolkit,
+        handlers,
+        finish_guard=lambda _t: None,
+        on_truncated_output=on_truncated,
+    )
+    assert ended
+    assert banked == ["```python\ndef test_a():\n    ass"]
+    assert "use_backup" in agent.turns[1][-1]["content"]
+
+
+def test_a_dead_stream_with_text_is_treated_as_a_cut_off(agent, toolkit, handlers, monkeypatch):
+    # A stream that died mid answer (an error, no finish reason) keeps its
+    # partial text and gets the same continuation as a cap cut-off.
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", True)
+    agent.script = [
+        _message(content="def test_a():\n    ret"),
+        _assistant(content="done"),
+    ]
+
+    calls = []
+
+    def _send_turn(request, messages, usage=None, *, stream=False):  # noqa: ARG001
+        agent.turns.append(list(messages))
+        calls.append(1)
+        message = agent.script.pop(0)
+        if usage is not None and len(calls) == 1:
+            usage.error = "APITimeoutError('stream died')"
+        return message
+
+    agent._client.send_turn.side_effect = _send_turn
+    _content, ended = _run(agent, toolkit, handlers, finish_guard=lambda _t: None)
+    assert ended
+    assert agent.turns[1][-2]["content"] == "def test_a():\n    ret"
+    assert "output token limit" in agent.turns[1][-1]["content"]
+
+
+def test_a_continuation_records_its_parent_call(agent, toolkit, handlers, monkeypatch):
+    # The trace links a continuation to the cut-off call it continues.
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", True)
+    agent.script = [
+        _message(content="def test_a(", finish_reason="length"),
+        _assistant(tool_calls=[("budget_left", {})]),
+        _assistant(content="done"),
+    ]
+
+    def _send_turn(request, messages, usage=None, *, stream=False):  # noqa: ARG001
+        message = agent.script[0]
+        if usage is not None:
+            usage.finish_reason = getattr(message, "finish_reason", None)
+        return agent.script.pop(0)
+
+    agent._client.send_turn.side_effect = _send_turn
+    records = []
+    monkeypatch.setattr(
+        "pynguin.large_language_model.llmagent.write_record", records.append
+    )
+    _content, ended = _run(agent, toolkit, handlers, finish_guard=lambda _t: None)
+    assert ended
+    assert records[0].parent_call_id is None
+    assert records[1].parent_call_id == records[0].call_id
+    assert records[2].parent_call_id is None

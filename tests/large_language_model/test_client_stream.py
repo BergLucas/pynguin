@@ -131,6 +131,7 @@ def test_send_turn_streams_and_records_usage(monkeypatch):
         _request(), [{"role": "user", "content": "hi"}], usage=usage, stream=True
     )
     assert create.call_args.kwargs["stream"] is True
+    assert create.call_args.kwargs["stream_options"] == {"include_usage": True}
     assert message.content == "```python\ndef test_a(): pass\n```"
     assert usage.input_tokens == 10
     assert usage.output_tokens == 5

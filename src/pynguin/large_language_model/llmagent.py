@@ -159,6 +159,13 @@ _OUTPUT_LIMIT_NOTICE = (
     " full but smaller."
 )
 
+# Appended to the notice when the algorithm kept the cut-off text: the model
+# can bank it as-is through its use_backup tool instead of regenerating it.
+_BACKUP_SAVED_NOTICE = (
+    " What you had written is kept: call use_backup(mode='append' or"
+    " 'overwrite') to take it, or ignore it and continue writing."
+)
+
 
 @dataclasses.dataclass
 class _HarnessToolState:
@@ -245,12 +252,13 @@ class _HarnessToolState:
             return ""
         return (
             f"You spent {self.context_calls} reads and probes and your suite"
-            " still has no test. Write one now: add it with write_suite or"
-            " replace_test(name, code) from what you have already seen and"
-            " submit it with submit_suite. Tests bank their coverage the"
-            " moment they run, so an early imperfect test is worth more than"
-            " another read; after submitting, reads and probes are yours again"
-            " (and a failing test is exactly what a probe is for)."
+            " still has no test. Write one now: end your next message with a"
+            " ```python block holding the suite and call write_suite (or add"
+            " one test with replace_test(name, code)) from what you have"
+            " already seen, then submit it with submit_suite. Tests bank their"
+            " coverage the moment they run, so an early imperfect test is worth"
+            " more than another read; after submitting, reads and probes are"
+            " yours again (and a failing test is exactly what a probe is for)."
         )
 
     def _refuse_context_call(self, name: str, key: str, max_calls: int | None) -> str:
@@ -301,12 +309,21 @@ class _HarnessToolState:
             return self._write_first_refusal()
         return ""
 
-    def serve(self, calls: list[dict], messages: list[dict]) -> list[dict]:
+    def serve(
+        self,
+        calls: list[dict],
+        messages: list[dict],
+        *,
+        answer: str = "",
+    ) -> list[dict]:
         """Serves one assistant turn's tool calls, appending the results to the messages.
 
         Args:
             calls: The serialised tool calls of the assistant message.
             messages: The conversation; the tool results are appended to it.
+            answer: The text part of the assistant message the calls come with;
+                handler tools that read the model's prose (``write_suite``) get
+                it under the reserved ``__answer__`` argument key.
 
         Returns:
             The tool-call log for the trace (name, arguments, and the full result
@@ -328,6 +345,7 @@ class _HarnessToolState:
                 except json.JSONDecodeError:
                     parsed = None
                 if name in self.handlers:
+                    parsed = self._with_answer(name, parsed, answer)
                     try:
                         result = str(
                             self.handlers[name](parsed if isinstance(parsed, dict) else {})
@@ -358,6 +376,31 @@ class _HarnessToolState:
             self._log_call(log, name, arguments, result)
             messages.append(_tool_message(call["id"], result))
         return log
+
+    @staticmethod
+    def _with_answer(name: str, parsed: Any, answer: str) -> Any:
+        """The arguments of a call that reads the answer's prose for its payload.
+
+        The commit flavour of ``write_suite`` (no ``code`` argument) takes its
+        suite from the message's last ```python block, so the answer text is
+        handed to the handler under the reserved ``__answer__`` key.
+
+        Args:
+            name: The tool being served.
+            parsed: The JSON-decoded arguments (a dict, or None).
+            answer: The text part of the assistant message.
+
+        Returns:
+            The arguments to pass to the handler.
+        """
+        if (
+            name == "write_suite"
+            and isinstance(parsed, dict)
+            and answer
+            and not str(parsed.get("code") or "").strip()
+        ):
+            return {**parsed, "__answer__": answer}
+        return parsed
 
     def _log_call(self, log: list[dict], name: str, arguments: str, result: str) -> None:
         """Records one served call and tracks the identical-call streaks.
@@ -1137,6 +1180,7 @@ class LLMAgent:  # noqa: PLR0904
         finish_guard: Callable[[str | None], str | None] | None = None,
         max_turns: int,
         suite_is_empty: Callable[[], bool] | None = None,
+        on_truncated_output: Callable[[str], bool] | None = None,
     ) -> tuple[str | None, bool]:
         """Runs the persistent tool-calling conversation of the LLM harness.
 
@@ -1173,6 +1217,11 @@ class LLMAgent:  # noqa: PLR0904
             suite_is_empty: Tells whether the model's suite still holds no test;
                 consulted to refuse further context reads once the model has
                 read enough to write one (see ``_WRITE_FIRST_AFTER_CALLS``).
+            on_truncated_output: Consulted when a streamed turn ends at the
+                output cap with the partial text: the algorithm may keep it
+                (e.g. an unfinished suite block, offered back through its
+                ``use_backup`` tool). True when it did, and the continuation
+                notice says so.
 
         Returns:
             The last text content of the conversation (None if no turn returned any),
@@ -1200,6 +1249,9 @@ class LLMAgent:  # noqa: PLR0904
         # How many turns in a row ended at the output-token cap; the continuations
         # they get are bounded (see _OUTPUT_LIMIT_NOTICE).
         cut_offs = 0
+        # The call a cut-off turn's continuation continues from (its trace
+        # record's id), None when the next turn is a fresh answer.
+        continuation_of: str | None = None
 
         for _turn in range(max(2, max_turns)):
             turn_request = dataclasses.replace(
@@ -1209,7 +1261,12 @@ class LLMAgent:  # noqa: PLR0904
                 if stream_turns
                 else request.max_tokens,
             )
-            record = _new_record(turn_request, prompt, purpose=CallPurpose.HARNESS.value)
+            record = _new_record(
+                turn_request,
+                prompt,
+                purpose=CallPurpose.HARNESS.value,
+                parent_call_id=continuation_of,
+            )
             if sent_at:
                 # A persistent conversation would repeat the whole history, and the
                 # opening system/user prompt with it, in every record: a turn after
@@ -1231,13 +1288,21 @@ class LLMAgent:  # noqa: PLR0904
             content = message.content or content
             record.response = message.content or ""
 
-            if stream_turns and usage.finish_reason == "length":
-                # The turn died at the output cap mid answer. Keep the partial
-                # text as the conversation's assistant message (the next call
+            if stream_turns and (
+                usage.finish_reason == "length"
+                or (usage.error is not None and (message.content or ""))
+            ):
+                # The turn ended mid answer: at the output cap, or on a stream
+                # that died after it started producing. Keep the partial text
+                # as the conversation's assistant message (the next call
                 # re-prefills it: the model continues its own sentence or test
                 # mid-word) but never a half-emitted tool call, whose argument
                 # JSON cannot be served; ask for the rest in smaller pieces.
                 cut_offs += 1
+                saved = (
+                    on_truncated_output is not None
+                    and on_truncated_output(message.content or "")
+                )
                 messages.append({"role": "assistant", "content": message.content or ""})
                 self._finish_harness_turn(record, record.response, usage, started)
                 if cut_offs > llm_config.harness_output_limit_continuations:
@@ -1251,10 +1316,16 @@ class LLMAgent:  # noqa: PLR0904
                         return content, True
                     messages.append({"role": "user", "content": verdict})
                     cut_offs = 0
+                    continuation_of = None
                     continue
-                messages.append({"role": "user", "content": _OUTPUT_LIMIT_NOTICE})
+                continuation_of = record.call_id
+                notice = _OUTPUT_LIMIT_NOTICE + (
+                    _BACKUP_SAVED_NOTICE if saved else ""
+                )
+                messages.append({"role": "user", "content": notice})
                 continue
             cut_offs = 0
+            continuation_of = None
 
             if not calls:
                 if "```" in (message.content or "") and "write_suite" in handlers:
@@ -1277,7 +1348,7 @@ class LLMAgent:  # noqa: PLR0904
                 "content": message.content or "",
                 "tool_calls": calls,
             })
-            tool_log = state.serve(calls, messages)
+            tool_log = state.serve(calls, messages, answer=message.content or "")
             if tool_log:
                 count(RuntimeVariable.LLMContextToolCalls, len(tool_log))
             record.tool_calls = tool_log

@@ -811,7 +811,9 @@ class OpenAIClient(LLMClient):
         accumulator = _StreamAccumulator()
         interrupted: Exception | None = None
         try:
-            with self._client.chat.completions.create(**kwargs, stream=True) as stream:
+            with self._client.chat.completions.create(
+                **kwargs, stream=True, stream_options={"include_usage": True}
+            ) as stream:
                 for chunk in stream:
                     accumulator.feed(chunk)
                     if (left := self._time_to_deadline()) is not None and left <= 0:

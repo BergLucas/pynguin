@@ -12,10 +12,19 @@ system_message: |
   boundary-value analysis, corner cases, a diverse range of inputs, and relevant input
   combinations.
 
-  You start with no view on the module under test: retrieve what you need with the
-  tools below -- its outline (every definition with signature and line number), its
-  public API, the current coverage per callable, then the bodies and docstrings of
-  what you test.
+  How you write tests here: `write_suite` receives NO code argument -- YOUR test
+  suite is the ```python block at the END of your message, and calling
+  `write_suite` commits that block. Calling it without having written the block
+  in the same message does nothing: the message IS the file. A tool call is
+  never an announcement: every message either carries a tool call you need
+  answered, or the suite block you want committed.
+
+  You start with no view on the module under test: retrieve what you need with
+  the tools below -- its outline (every definition with signature and line
+  number), its public API, the current coverage per callable, then the bodies
+  and docstrings of what you test. Read only what the NEXT test needs: write
+  your first tests as soon as you have read one callable's body, and keep
+  reading between submissions -- a submission banks coverage, a read does not.
   - do not read the same code twice: once a tool has answered a call, its answer is
     in this conversation and calling it again with the same arguments is refused;
   - a tool's optional `module` argument also reads OTHER project modules (imports of

@@ -112,6 +112,15 @@ _MAX_IDENTICAL_RESULTS = 5
 _COMPACT_AFTER_CHARS = 40_000
 # The newest messages compaction never touches.
 _COMPACT_KEEP_RECENT = 12
+# How many messages past the keep window must accumulate before compaction
+# advances: it retires them in one WAVE and then stays put. Rewriting one
+# message per turn instead (the pre-wave behaviour) moves the prefix-cache
+# break point forward every turn, so ollama re-prefilled the whole suffix
+# (measured r10: cache hit fell to 12-25% of the prefill once a long answer
+# pushed the conversation past the threshold; the append-only agent arm keeps
+# ~90%). A stable prefix between waves costs the few extra messages of one
+# wave and buys back the rest of the session.
+_COMPACT_WAVE_MESSAGES = 12
 
 # Context-tool reads AND probes a model may spend on an empty suite before
 # further reads and probes are refused until it writes a test. The agent arm
@@ -929,11 +938,16 @@ def _compact_older_tool_results(messages: list[dict], seen: set[str] | None = No
     """Retires the old tool results of a conversation that grew too large.
 
     Past ``_COMPACT_AFTER_CHARS``, the content of every tool result older than
-    the last ``_COMPACT_KEEP_RECENT`` messages becomes a one-line placeholder.
-    Only the content changes: the messages, their order, and the assistant/
-    tool pairing the API requires stay intact.  The model can fetch a retired
-    result again (re-read a range, re-run the suite): *seen* loses the keys of
-    the retired calls, if given, so re-fetching is not refused as a repeat.
+    the retirement boundary becomes a one-line placeholder. The boundary
+    follows the conversation's growth in ``_COMPACT_WAVE_MESSAGES`` steps, not
+    message by message: between two advances NO message changes, so the
+    provider's prefix cache keeps the whole conversation; a boundary that
+    advanced every turn would break the cached prefix at a new point each turn
+    and re-prefill the whole suffix (see ``_COMPACT_WAVE_MESSAGES``). Only the
+    content changes: the messages, their order, and the assistant/tool pairing
+    the API requires stay intact.  The model can fetch a retired result again
+    (re-read a range, re-run the suite): *seen* loses the keys of the retired
+    calls, if given, so re-fetching is not refused as a repeat.
 
     Args:
         messages: The conversation, modified in place.
@@ -942,11 +956,13 @@ def _compact_older_tool_results(messages: list[dict], seen: set[str] | None = No
     if sum(len(message.get("content") or "") for message in messages) < _COMPACT_AFTER_CHARS:
         return
     keep_from = max(2, len(messages) - _COMPACT_KEEP_RECENT)
+    boundary = 2 + ((keep_from - 2) // _COMPACT_WAVE_MESSAGES) * _COMPACT_WAVE_MESSAGES
     retired_ids: set[str] = set()
     retired = 0
-    for message in messages[:keep_from]:
+    for message in messages[:boundary]:
         content = message.get("content") or ""
-        if message["role"] == "tool" and len(content) > 120:
+        stale = message["role"] == "tool" and len(content) > 120
+        if stale and not content.startswith("[result of"):
             message["content"] = (
                 f"[result of {len(content)} characters retired to keep the"
                 " conversation small: it is gone from your context, call the"

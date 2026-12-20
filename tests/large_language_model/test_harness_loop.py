@@ -313,7 +313,8 @@ def test_compaction_retires_old_tool_results(agent, toolkit, handlers, monkeypat
     # newest messages and all pairing survive; the conversation keeps working.
     toolkit.call.return_value = "x" * 40000
     monkeypatch.setattr(llmagent, "_COMPACT_AFTER_CHARS", 60000)
-    monkeypatch.setattr(llmagent, "_COMPACT_KEEP_RECENT", 4)
+    monkeypatch.setattr(llmagent, "_COMPACT_KEEP_RECENT", 2)
+    monkeypatch.setattr(llmagent, "_COMPACT_WAVE_MESSAGES", 2)
     agent.script[:] = [
         _assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 401, 801)
     ] + [_assistant(content="done")]
@@ -326,6 +327,36 @@ def test_compaction_retires_old_tool_results(agent, toolkit, handlers, monkeypat
     # The newest tool result survived with its content.
     assert last[-1]["role"] == "tool"
     assert len(last[-1]["content"]) > 1000
+
+
+def test_compaction_advances_in_waves_not_message_by_message(agent, toolkit, handlers, monkeypatch):
+    # Between two waves the conversation bytes stay identical (the provider's
+    # prefix cache keeps them); a wave only retires what an earlier one left.
+    answers = iter(f"{i:0>6}" + "x" * 40000 for i in range(10))
+    toolkit.call.side_effect = lambda *_a, **_k: next(answers)
+    monkeypatch.setattr(llmagent, "_COMPACT_AFTER_CHARS", 1)
+    monkeypatch.setattr(llmagent, "_COMPACT_KEEP_RECENT", 2)
+    monkeypatch.setattr(llmagent, "_COMPACT_WAVE_MESSAGES", 6)
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": line})]) for line in range(1, 8)
+    ] + [_assistant(content="done")]
+    _content, finished = _run(agent, toolkit, handlers, max_turns=12)
+
+    assert finished
+    turns = agent.turns
+    retired_counts = [
+        sum(1 for m in t if m["role"] == "tool" and "retired" in m["content"]) for t in turns
+    ]
+    assert any(retired_counts), retired_counts
+    # Within a wave the retired set is byte-stable: two consecutive turns of the
+    # same wave saw the same placeholders, so some count value repeats.
+    assert len(set(retired_counts)) < len(retired_counts), retired_counts
+    # A retired placeholder is never rewritten by a later wave (same content).
+    seen = {}
+    for turn in turns:
+        for i, message in enumerate(turn):
+            if message["role"] == "tool" and message["content"].startswith("[result of"):
+                assert seen.setdefault(i, message["content"]) == message["content"]
 
 
 def test_turn_records_show_only_the_new_input(agent, toolkit, handlers, monkeypatch):
@@ -602,6 +633,7 @@ def test_compaction_lets_a_retired_result_be_fetched_again(agent, toolkit, handl
     toolkit.call.return_value = "x" * 40000
     monkeypatch.setattr(llmagent, "_COMPACT_AFTER_CHARS", 60000)
     monkeypatch.setattr(llmagent, "_COMPACT_KEEP_RECENT", 2)
+    monkeypatch.setattr(llmagent, "_COMPACT_WAVE_MESSAGES", 2)
     agent.script[:] = [
         _assistant(tool_calls=[("read_module", {"offset": 1})]),
         _assistant(tool_calls=[("read_module", {"offset": 401})]),

@@ -547,18 +547,18 @@ def test_write_first_guard_never_applies_without_probe(agent, toolkit, handlers)
 
 
 def test_write_first_guard_counts_probes_and_refuses_them(agent, toolkit, handlers):
-    # Probing is exploring: run_probe spends the write-first budget like a read
+    # Probing is exploring: run_python spends the write-first budget like a read
     # (measured on the cluster: a session with 58 probes and 0 tests), and once
     # the budget is spent on an empty suite, further probes are refused too.
-    handlers["run_probe"] = MagicMock(return_value="probe says ok")
+    handlers["run_python"] = MagicMock(return_value="probe says ok")
     agent.script[:] = [
-        _assistant(tool_calls=[("run_probe", {"code": f"f({i})"})]) for i in range(5)
+        _assistant(tool_calls=[("run_python", {"code": f"f({i})"})]) for i in range(5)
     ] + [_assistant(content="done")]
     _content, finished = _run(agent, toolkit, handlers, max_turns=10, suite_is_empty=lambda: True)
 
     assert finished
     # Four probes were served; the fifth was refused by the guard.
-    assert handlers["run_probe"].call_count == llmagent._WRITE_FIRST_AFTER_CALLS
+    assert handlers["run_python"].call_count == llmagent._WRITE_FIRST_AFTER_CALLS
     refusal = agent.turns[-1][-1]
     assert refusal["role"] == "tool"
     assert "Write one now" in refusal["content"]
@@ -568,15 +568,15 @@ def test_write_first_guard_lets_probes_after_a_test(agent, toolkit, handlers):
     # Debugging stays allowed: once the suite holds a test, probes answer even
     # after the budget was spent while it was empty.
     state = {"empty": True}
-    handlers["run_probe"] = MagicMock(return_value="probe says ok")
+    handlers["run_python"] = MagicMock(return_value="probe says ok")
     handlers["submit_suite"] = MagicMock(
         side_effect=lambda _a: state.update(empty=False) or "1 test runs, goals 1/3."
     )
     agent.script[:] = [
-        _assistant(tool_calls=[("run_probe", {"code": f"f({i})"})]) for i in range(4)
+        _assistant(tool_calls=[("run_python", {"code": f"f({i})"})]) for i in range(4)
     ] + [
         _assistant(tool_calls=[("submit_suite", {"code": "def test_f(): pass"})]),
-        _assistant(tool_calls=[("run_probe", {"code": "f(99)"})]),
+        _assistant(tool_calls=[("run_python", {"code": "f(99)"})]),
         _assistant(content="done"),
     ]
     _content, finished = _run(
@@ -585,7 +585,7 @@ def test_write_first_guard_lets_probes_after_a_test(agent, toolkit, handlers):
 
     assert finished
     # The probe after the submission was served: 5 probes.
-    assert handlers["run_probe"].call_count == 5
+    assert handlers["run_python"].call_count == 5
 
 
 def test_compaction_lets_a_retired_result_be_fetched_again(agent, toolkit, handlers, monkeypatch):

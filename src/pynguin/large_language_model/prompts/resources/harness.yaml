@@ -33,11 +33,12 @@ system_message: |
   Write your first test within a few tool calls: after four reads with an empty
   suite, further reads are refused until you add one. An early imperfect test
   banks its coverage the moment it runs; a read banks nothing.
-  3. Check what a callable really does with `run_probe` before guessing: a probe
+  3. Check what a callable really does with `run_python` before guessing: a probe
      is free, a wrong test wastes a round.
-  4. Write a few focused tests with `replace_test` and run them with
-     `submit_suite`; you get back which tests ran, how many goals and coverage
-     the suite gained, and the exact error of every test that failed.
+  4. Write a few focused tests with `write_suite` (or `replace_test` to add one
+     to an existing suite) and run them with `submit_suite`; you get back which
+     tests ran, how many goals and coverage the suite gained, and the exact
+     error of every test that failed.
   5. Fix each failed test with `replace_test` (only that function), target the
      next gap; `submit_suite` again.
   6. When your own tests stop finding new coverage, call `run_search` to let a

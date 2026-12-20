@@ -411,8 +411,9 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
 
     One persistent conversation spans the whole generation: the model reads the
     module through the context tools, probes the API with throwaway snippets, and
-    maintains its test suite as a source string it edits function by function
-    (``replace_test``, ``edit``) and runs through ``submit_suite``, with the
+    maintains its test suite as a source string it writes whole (``write_suite``)
+    or edits function by function (``replace_test``, ``edit``) and runs through
+    ``submit_suite``, with the
     failures and the coverage gain reported back into the conversation.  When
     ``large_language_model.harness_search`` is set, a genetic search can mutate
     the archive's tests; its result is rendered back into the suite source.  The
@@ -524,10 +525,11 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         toolkit: ModuleContextTools | None = candidate if candidate.available else None
         handlers: dict[str, Any] = {
             "submit_suite": self._tool_submit_suite,
+            "write_suite": self._tool_write_suite,
             "read_suite": self._tool_read_suite,
             "replace_test": self._tool_replace_test,
             "edit": self._tool_edit,
-            "run_probe": self._tool_run_probe,
+            "run_python": self._tool_run_python,
             "budget_left": self._tool_budget_left,
         }
         schemas = self._harness_tool_schemas()
@@ -573,32 +575,50 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         """The OpenAI schemas of the harness tools for the current configuration.
 
         Returns:
-            ``submit_suite``, the edit tools (``replace_test``, ``edit``,
-            ``read_suite``), ``run_probe``, ``budget_left``, plus ``run_search``
-            when ``large_language_model.harness_search`` is set.
+            ``submit_suite``, the edit tools (``write_suite``, ``replace_test``,
+            ``edit``, ``read_suite``), ``run_python``, ``budget_left``, plus
+            ``run_search`` when ``large_language_model.harness_search`` is set.
         """
         llm_config = config.configuration.large_language_model
         schemas = [
             _harness_tool(
                 "submit_suite",
-                "Run your test suite: Pynguin deserialises the current suite"
-                " source, executes every test, records the working ones and"
+                "Run your stored test suite: Pynguin deserialises the current"
+                " suite source, executes every test, records the working ones and"
                 " reports how many goals and how much coverage the suite now"
-                " reaches, plus the exact error of every test that failed. Pass"
-                " `code` to set the suite source first (first suite, or a"
-                " wholesale rewrite); without `code` it runs the source you built"
-                " with replace_test/`edit`. Submit again after every few"
-                " edits: only submitted tests survive the session's deadline.",
+                " reaches, plus the exact error of every test that failed. Write"
+                " or change the source first (write_suite, replace_test, `edit`);"
+                " submit again after every few edits: only submitted tests"
+                " survive the session's deadline.",
+                {},
+                [],
+            ),
+            _harness_tool(
+                "write_suite",
+                "Write your whole test suite in one call: the imports and every"
+                " test_ function, as one Python source file. This overwrites"
+                " your suite (prefer replace_test or `edit` to change one test"
+                " of an existing suite). The source is stored, not run: call"
+                " submit_suite to measure it, or pass run=true to write and run"
+                " in one call.",
                 {
                     "code": {
                         "type": "string",
                         "description": (
-                            "Optional: the full new suite source (imports and"
-                            " test_ functions) to store before running it."
+                            "The full suite source (imports and test_ functions),"
+                            " inside a ```python block or plain code."
                         ),
-                    }
+                    },
+                    "run": {
+                        "type": "boolean",
+                        "description": (
+                            "True runs the suite right away (like submit_suite)"
+                            " and answers with its coverage report; the default"
+                            " false only stores it."
+                        ),
+                    },
                 },
-                [],
+                ["code"],
             ),
             _harness_tool(
                 "read_suite",
@@ -644,23 +664,41 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
             _harness_tool(
                 "edit",
                 "Find and replace exact text in your suite source: for imports,"
-                " constants, or a small change inside a test function. The find"
-                " text must match exactly once (add context if it does not), so"
-                " this cannot silently rewrite the wrong test.",
+                " constants, or a change inside a test function. Send a list of"
+                " edits, applied in order; each `find` must match exactly (add"
+                " context if it does not), unless replace_all makes it replace"
+                " every occurrence. This cannot silently rewrite the wrong test.",
                 {
-                    "find": {
-                        "type": "string",
-                        "description": "The exact current text to replace.",
-                    },
-                    "replace": {
-                        "type": "string",
-                        "description": "The text to put in its place.",
-                    },
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "find": {
+                                    "type": "string",
+                                    "description": "The exact current text to replace.",
+                                },
+                                "replace": {
+                                    "type": "string",
+                                    "description": "The text to put in its place.",
+                                },
+                                "replace_all": {
+                                    "type": "boolean",
+                                    "description": (
+                                        "True replaces every occurrence of `find`,"
+                                        " not just a unique one."
+                                    ),
+                                },
+                            },
+                            "required": ["find", "replace"],
+                        },
+                        "description": "The edits to apply to the suite source, in order.",
+                    }
                 },
-                ["find", "replace"],
+                ["edits"],
             ),
             _harness_tool(
-                "run_probe",
+                "run_python",
                 "Execute a throwaway Python snippet in the same environment as"
                 " your tests and report its stdout and traceback. Use it to"
                 " DEBUG a failing test: check the one thing its error asks"
@@ -739,13 +777,13 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         lines = [
             "Harness tools: Pynguin runs them and answers in this conversation (see"
             " their schemas). Your test suite is a source file you own: create it"
-            " with `submit_suite(code=...)`, change it with `replace_test` (one"
-            " function at a time) or `edit` (exact find/replace), and run it with"
-            " `submit_suite`. Rules that govern them:",
+            " with `write_suite` (the whole file at once, `run=true` to measure it"
+            " right away), change one test of it with `replace_test` or `edit`,"
+            " and run it with `submit_suite`. Rules that govern them:",
             "- Do the work with tool calls, not with prose: describing the tests"
             " you plan to write does nothing, write them directly into the"
-            " `replace_test(name=..., code=...)` call.",
-            "- Use `run_probe(code=...)` to DEBUG, not to explore: it runs a"
+            " `write_suite(code=...)` or `replace_test(name=..., code=...)` call.",
+            "- Use `run_python(code=...)` to DEBUG, not to explore: it runs a"
             " throwaway snippet and shows its output and traceback, so use it"
             " when a test fails and you cannot tell from the error what the"
             " callable did. Write the test first: a wrong guess is cheap, you"
@@ -780,23 +818,59 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
     def _tool_submit_suite(self, arguments: dict) -> str:
         """Runs the ``submit_suite`` tool: run the suite source, measure, report back.
 
-        With ``code`` the suite source is set first (first suite or wholesale
-        rewrite); without it the stored source is run as-is.
-
         Args:
-            arguments: The JSON-decoded tool arguments (optional ``code``).
+            arguments: Unused JSON-decoded tool arguments.
 
         Returns:
             The result message for the model.
         """
+        return self._run_suite()
+
+    def _tool_write_suite(self, arguments: dict) -> str:
+        """Runs the ``write_suite`` tool: store the whole suite source in one call.
+
+        The suite-level counterpart of ``replace_test`` (one function): one call
+        replaces the entire source, the way an agent writes a whole file. The
+        source is only stored, so a model that writes a broken file learns it
+        from the next ``submit_suite`` rather than from a refusal here; with
+        ``run`` it gets that measurement immediately (write + run in one turn).
+
+        Args:
+            arguments: The JSON-decoded tool arguments (``code``, optional ``run``).
+
+        Returns:
+            The result message for the model, the submit report when ``run``.
+        """
         raw = arguments.get("code")
-        if isinstance(raw, str) and raw.strip():
-            self._suite_source = self.model.extract_python_code_from_llm_output(raw)
+        code = self.model.extract_python_code_from_llm_output(raw if isinstance(raw, str) else "")
+        if not code.strip():
+            return (
+                "write_suite: `code` must hold the whole suite source (imports"
+                " and test_ functions)."
+            )
+        self._suite_source = code
+        if arguments.get("run"):
+            return self._run_suite()
+        return self._measured_later(
+            f"write_suite: your suite source now holds"
+            f" {len(_test_function_names(code))} test functions. Call"
+            " submit_suite to run them."
+        )
+
+    def _run_suite(self) -> str:
+        """Runs, records and reports the current suite source (the submit half).
+
+        ``submit_suite`` calls this directly; ``write_suite`` with ``run`` calls
+        it right after storing the source.
+
+        Returns:
+            The per-test and coverage report for the model.
+        """
         python_code = self._suite_source
         if not python_code.strip():
             return (
-                "submit_suite: your suite is empty. Pass the suite source in"
-                " `code`, or build it with replace_test first."
+                "submit_suite: your suite is empty. Write it with write_suite"
+                " first."
             )
         result = deserialize_code_to_testcases(
             _inline_module_preamble(python_code),
@@ -1063,35 +1137,59 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         return message
 
     def _tool_edit(self, arguments: dict) -> str:
-        """Runs the ``edit`` tool: one exact find/replace in the suite source.
+        """Runs the ``edit`` tool: exact find/replace steps on the suite source.
+
+        A list of edits is applied in order, the way an agent patches a file:
+        one call can fix an import and a test body together. Each step must
+        match, or the whole call fails and the source is untouched: a partially
+        applied list would leave a suite the model did not write.
 
         Args:
-            arguments: The JSON-decoded tool arguments (``find``, ``replace``).
+            arguments: The JSON-decoded tool arguments (``edits``).
 
         Returns:
             The result message for the model.
         """
-        find = str(arguments.get("find") or "")
-        replace = str(arguments.get("replace") or "")
-        if not find:
-            return "edit: pass the exact `find` text to replace."
-        count = self._suite_source.count(find)
-        if count == 0:
-            return (
-                "edit: the `find` text is not in your suite (it must match"
-                " exactly, including indentation). read_suite shows the current"
-                " source."
-            )
-        if count > 1:
-            return (
-                f"edit: the `find` text occurs {count} times; add surrounding"
-                " lines so it matches exactly one place."
-            )
-        self._suite_source = self._suite_source.replace(find, replace, 1)
-        return self._measured_later("edit: replaced it. Call submit_suite to run the suite again.")
+        edits = arguments.get("edits")
+        if isinstance(edits, dict):
+            edits = [edits]
+        if not isinstance(edits, list) or not edits:
+            return "edit: pass `edits`, a list of {find, replace} steps."
+        source = self._suite_source
+        applied = 0
+        for index, step in enumerate(edits):
+            if not isinstance(step, dict):
+                return f"edit: step {index + 1} is not a {{find, replace}} object."
+            find = str(step.get("find") or "")
+            replace = str(step.get("replace") or "")
+            if not find:
+                return f"edit: step {index + 1} has an empty `find`."
+            count = source.count(find)
+            if count == 0:
+                return (
+                    f"edit: step {index + 1}, the `find` text is not in your"
+                    " suite (it must match exactly, including indentation)."
+                    " read_suite shows the current source. Nothing was changed."
+                )
+            if count > 1 and not step.get("replace_all"):
+                return (
+                    f"edit: step {index + 1}, the `find` text occurs {count}"
+                    " times; add surrounding lines so it matches exactly one"
+                    " place, or set replace_all. Nothing was changed."
+                )
+            if step.get("replace_all"):
+                source = source.replace(find, replace)
+            else:
+                source = source.replace(find, replace, 1)
+            applied += 1
+        self._suite_source = source
+        return self._measured_later(
+            f"edit: applied {applied} edit{'s' if applied != 1 else ''}."
+            " Call submit_suite to run the suite again."
+        )
 
-    def _tool_run_probe(self, arguments: dict) -> str:
-        """Runs the ``run_probe`` tool: a throwaway snippet in the SUT environment.
+    def _tool_run_python(self, arguments: dict) -> str:
+        """Runs the ``run_python`` tool: a throwaway snippet in the SUT environment.
 
         The snippet is executed in a subprocess that imports the same modules the
         tests run against; its stdout and traceback are reported so the model can
@@ -1106,7 +1204,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         raw = arguments.get("code")
         code = self.model.extract_python_code_from_llm_output(raw if isinstance(raw, str) else "")
         if not code.strip():
-            return "run_probe: pass Python code to execute."
+            return "run_python: pass Python code to execute."
         try:
             proc = subprocess.run(  # noqa: S603
                 [sys.executable, "-c", code],
@@ -1116,9 +1214,9 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            return "run_probe: the snippet ran for 30s without finishing (timeout)."
+            return "run_python: the snippet ran for 30s without finishing (timeout)."
         except OSError as error:
-            return f"run_probe: could not start the probe process: {error}"
+            return f"run_python: could not start the probe process: {error}"
         out = (proc.stdout or "").strip()
         err = (proc.stderr or "").strip()
         parts = [f"probe exit={proc.returncode}"]
@@ -1262,8 +1360,8 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
                 )
             return (
                 "Do not announce the next step, take it: write the tests with"
-                " replace_test(name, code) and run them with submit_suite"
-                " directly in this turn."
+                " write_suite(code) or replace_test(name, code) and run them"
+                " with submit_suite directly in this turn."
             )
         self._guard_refusals += 1
         self._announce_refusals = 0

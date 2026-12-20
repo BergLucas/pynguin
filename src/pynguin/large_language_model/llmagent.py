@@ -208,7 +208,7 @@ class _HarnessToolState:
     def _write_first_refusal(self) -> str:
         """Answers a context read or probe from a model that read but never wrote.
 
-        `run_probe` counts toward the read budget: a probe answers in a few
+        `run_python` counts toward the read budget: a probe answers in a few
         hundred characters, but a session that probes its way past the budget
         without writing one test banks nothing either (measured: a 2b session
         with 58 probes and 0 tests, a 27b session with 19, both ending with an
@@ -229,7 +229,7 @@ class _HarnessToolState:
             return ""
         return (
             f"You spent {self.context_calls} reads and probes and your suite"
-            " still has no test. Write one now: add it with"
+            " still has no test. Write one now: add it with write_suite or"
             " replace_test(name, code) from what you have already seen and"
             " submit it with submit_suite. Tests bank their coverage the"
             " moment they run, so an early imperfect test is worth more than"
@@ -267,7 +267,7 @@ class _HarnessToolState:
     def _refusal_for(self, name: str, key: str, max_calls: int | None) -> str:
         """The refusal a call meets before it is served, or '' when served.
 
-        A context read goes through the three context refusals; `run_probe`
+        A context read goes through the three context refusals; `run_python`
         only meets the write-first guard, which counts it (probing an empty
         suite explores without banking, see _write_first_refusal).
 
@@ -281,7 +281,7 @@ class _HarnessToolState:
         """
         if name in self.context_names:
             return self._refuse_context_call(name, key, max_calls)
-        if name == "run_probe":
+        if name == "run_python":
             return self._write_first_refusal()
         return ""
 
@@ -319,7 +319,7 @@ class _HarnessToolState:
                     except Exception as e:
                         _logger.exception("Harness tool %s failed", name)
                         result = f"{name} failed: {e!r}. Try again with corrected arguments."
-                    if name == "run_probe":
+                    if name == "run_python":
                         # A probe explores the module: it spends the write-first
                         # budget like a context read (see _write_first_refusal).
                         self.context_calls += 1

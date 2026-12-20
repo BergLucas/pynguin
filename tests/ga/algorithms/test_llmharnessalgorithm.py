@@ -114,10 +114,11 @@ def test_search_tool_offered_only_with_config(algorithm):
     names = [schema["function"]["name"] for schema in conversation["schemas"]]
     assert names == [
         "submit_suite",
+        "write_suite",
         "read_suite",
         "replace_test",
         "edit",
-        "run_probe",
+        "run_python",
         "budget_left",
     ]
 
@@ -128,10 +129,11 @@ def test_search_tool_offered_only_with_config(algorithm):
     assert names == [
         "submit_suite",
         "run_search",
+        "write_suite",
         "read_suite",
         "replace_test",
         "edit",
-        "run_probe",
+        "run_python",
         "budget_left",
     ]
 
@@ -186,7 +188,8 @@ def test_submit_suite_executes_and_reports(algorithm):
         patch.object(algorithm, "_refresh_coverage_snapshot"),
         patch.object(harness_module, "TestCaseChromosome", MagicMock(spec=tcc.TestCaseChromosome)),
     ):
-        report = algorithm._tool_submit_suite({"code": "def test_0(): pass\ndef test_1(): pass"})
+        code = "def test_0(): pass\ndef test_1(): pass"
+        report = algorithm._tool_write_suite({"code": code, "run": True})
 
     assert report.startswith("Ran 2 test functions from your suite")
     assert "cover 1 of 3 goals" in report
@@ -197,18 +200,21 @@ def test_submit_suite_executes_and_reports(algorithm):
 
 def test_submit_suite_unparseable_runs_nothing(algorithm):
     with _patched_deserialize(_result(status=ParseStatus.UNPARSEABLE)):
-        report = algorithm._tool_submit_suite({"code": "def broken(:"})
+        code = "def broken(:"
+        report = algorithm._tool_write_suite({"code": code, "run": True})
 
     assert "does not parse" in report
     assert algorithm._submissions == 0
     assert algorithm._iterations == 0
 
 
-def test_submit_suite_without_code_or_tests(algorithm):
+def test_submit_suite_without_tests(algorithm):
     assert "suite is empty" in algorithm._tool_submit_suite({})
-    assert "suite is empty" in algorithm._tool_submit_suite({"code": "   "})
     with _patched_deserialize(_result(test_cases=0)):
-        assert "no test functions" in algorithm._tool_submit_suite({"code": "x = 1"})
+        algorithm._suite_source = "x = 1"
+        assert "no test functions" in algorithm._tool_submit_suite({})
+    with _patched_deserialize(_result(test_cases=0)):
+        assert "whole suite source" in algorithm._tool_write_suite({"code": "   "})
 
 
 def test_submit_suite_reports_failures(algorithm):
@@ -236,7 +242,8 @@ def test_submit_suite_reports_failures(algorithm):
             MagicMock(side_effect=chromosomes),
         ),
     ):
-        report = algorithm._tool_submit_suite({"code": "def test_0(): pass\ndef test_1(): pass"})
+        code = "def test_0(): pass\ndef test_1(): pass"
+        report = algorithm._tool_write_suite({"code": code, "run": True})
 
     assert "did not run cleanly" in report
     assert "ValueError" in report
@@ -425,8 +432,10 @@ def test_edit_tools_nudge_after_unrun_edits(algorithm):
     assert "Next concrete step: call submit_suite now" in report
     # A measured run resets the count: the next edit answers plainly again.
     algorithm._unrun_edits = 0
-    report = algorithm._tool_edit({"find": "def test_0():", "replace": "def test_0v2():"})
-    assert "replaced it" in report
+    report = algorithm._tool_edit({
+        "edits": [{"find": "def test_0():", "replace": "def test_0v2():"}]
+    })
+    assert "applied 1 edit" in report
     assert "Next concrete step" not in report
 
 
@@ -513,8 +522,9 @@ def test_submit_suite_inlines_the_preamble(algorithm):
         patch.object(algorithm, "_refresh_coverage_snapshot"),
         patch.object(harness_module, "TestCaseChromosome", MagicMock(spec=tcc.TestCaseChromosome)),
     ):
-        algorithm._tool_submit_suite({
-            "code": "class Fake:\n    x = 1\n\n\ndef test_a():\n    assert Fake.x == 1\n"
+        algorithm._tool_write_suite({
+            "code": "class Fake:\n    x = 1\n\n\ndef test_a():\n    assert Fake.x == 1\n",
+            "run": True,
         })
     assert captured["code"].count("class Fake") == 2  # module level + inlined into the test
     assert "def test_a" in captured["code"]
@@ -552,7 +562,7 @@ def test_submit_suite_warns_about_gutted_tests(algorithm):
         patch.object(algorithm, "_refresh_coverage_snapshot"),
         patch.object(harness_module, "TestCaseChromosome", MagicMock(spec=tcc.TestCaseChromosome)),
     ):
-        report = algorithm._tool_submit_suite({"code": code})
+        report = algorithm._tool_write_suite({"code": code, "run": True})
     assert "deserialised to nothing" in report
     assert "test_p" in report
 
@@ -616,7 +626,8 @@ def test_submit_suite_hints_when_tests_cover_nothing(algorithm):
         patch.object(algorithm, "_refresh_coverage_snapshot"),
         patch.object(harness_module, "TestCaseChromosome", MagicMock(side_effect=chromosomes)),
     ):
-        report = algorithm._tool_submit_suite({"code": "def test_a(): pass\ndef test_b(): pass"})
+        code = "def test_a(): pass\ndef test_b(): pass"
+        report = algorithm._tool_write_suite({"code": code, "run": True})
     assert "covered no goal of the module under test" in report
     assert "read_module" in report
 
@@ -634,7 +645,8 @@ def test_submit_suite_dead_tests_note_soft_when_some_tests_cover(algorithm):
         patch.object(algorithm, "_refresh_coverage_snapshot"),
         patch.object(harness_module, "TestCaseChromosome", MagicMock(side_effect=chromosomes)),
     ):
-        report = algorithm._tool_submit_suite({"code": "def test_a(): pass\ndef test_b(): pass"})
+        code = "def test_a(): pass\ndef test_b(): pass"
+        report = algorithm._tool_write_suite({"code": code, "run": True})
     assert "covered no goal" in report
     assert "read_module" not in report
 
@@ -677,15 +689,72 @@ def test_replace_test_deletes(algorithm):
 
 def test_edit_replaces_unique_text(algorithm):
     algorithm._suite_source = "import numpy as np\n\ndef test_a():\n    pass\n"
-    report = algorithm._tool_edit({"find": "import numpy", "replace": "import math"})
-    assert "replaced it" in report
+    report = algorithm._tool_edit({"edits": [{"find": "import numpy", "replace": "import math"}]})
+    assert "applied 1 edit" in report
     assert "import math" in algorithm._suite_source
+
+
+def test_edit_applies_a_list_in_order(algorithm):
+    # One call patches several places, like an agent's multi-edit patch.
+    algorithm._suite_source = "import numpy as np\n\ndef test_a():\n    assert np.x\n"
+    report = algorithm._tool_edit({
+        "edits": [
+            {"find": "import numpy as np", "replace": "import math as np"},
+            {"find": "assert np.x", "replace": "assert np.pi"},
+        ]
+    })
+    assert "applied 2 edits" in report
+    assert "import math as np" in algorithm._suite_source
+    assert "assert np.pi" in algorithm._suite_source
+
+
+def test_edit_replace_all(algorithm):
+    algorithm._suite_source = "def test_a():\n    pass\n\ndef test_b():\n    pass\n"
+    ambiguous = {"edits": [{"find": "    pass", "replace": "    ..."}]}
+    assert "occurs 2 times" in algorithm._tool_edit(ambiguous)
+    report = algorithm._tool_edit({
+        "edits": [{"find": "    pass", "replace": "    assert True", "replace_all": True}]
+    })
+    assert "applied 1 edit" in report
+    assert algorithm._suite_source.count("    assert True") == 2
+
+
+def test_edit_is_atomic_when_a_step_fails(algorithm):
+    # A half-applied list would leave a suite the model never wrote: one
+    # failing step leaves the source untouched.
+    algorithm._suite_source = "import numpy as np\n\ndef test_a():\n    pass\n"
+    report = algorithm._tool_edit({
+        "edits": [
+            {"find": "import numpy as np", "replace": "import math"},
+            {"find": "xxx", "replace": "yyy"},
+        ]
+    })
+    assert "not in your suite" in report
+    assert "Nothing was changed" in report
+    assert "import numpy as np" in algorithm._suite_source
 
 
 def test_edit_rejects_ambiguous_or_missing_find(algorithm):
     algorithm._suite_source = "def test_a():\n    pass\n\ndef test_b():\n    pass\n"
-    assert "not in your suite" in algorithm._tool_edit({"find": "xxx"})
-    assert "occurs 2 times" in algorithm._tool_edit({"find": "    pass"})
+    missing = {"edits": [{"find": "xxx", "replace": "y"}]}
+    assert "not in your suite" in algorithm._tool_edit(missing)
+    twice = {"edits": [{"find": "    pass", "replace": "y"}]}
+    assert "occurs 2 times" in algorithm._tool_edit(twice)
+    assert "pass `edits`" in algorithm._tool_edit({})
+
+
+def test_write_suite_stores_then_runs(algorithm):
+    # write_suite alone stores the source and counts as an edit to run; with
+    # run=True it is the whole write+measure step of one turn (the agent's
+    # file-level action granularity).
+    algorithm._suite_source = ""
+    report = algorithm._tool_write_suite({"code": "def test_a():\n    pass\n"})
+    assert "1 test functions" in report
+    assert "submit_suite" in report
+    assert algorithm._suite_source == "def test_a():\n    pass\n"
+    assert algorithm._unrun_edits == 1
+    empty = algorithm._tool_write_suite({"code": "   "})
+    assert "whole suite source" in empty
 
 
 def test_read_suite_shows_numbered_source(algorithm):
@@ -695,11 +764,11 @@ def test_read_suite_shows_numbered_source(algorithm):
     assert "tests: test_a" in report
 
 
-def test_run_probe_reports_output_and_error(algorithm):
-    report = algorithm._tool_run_probe({"code": "print(1+1)"})
+def test_run_python_reports_output_and_error(algorithm):
+    report = algorithm._tool_run_python({"code": "print(1+1)"})
     assert "exit=0" in report
     assert "stdout:\n2" in report
-    report = algorithm._tool_run_probe({"code": "import sys; sys.exit(3)"})
+    report = algorithm._tool_run_python({"code": "import sys; sys.exit(3)"})
     assert "exit=3" in report
 
 

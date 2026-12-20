@@ -1388,13 +1388,21 @@ class LLMAgent:  # noqa: PLR0904
                 )
                 messages = [dict(message) for message in request.messages]
                 messages.append({"role": "user", "content": _FRESH_CONTEXT_NOTICE})
-                state = _HarnessToolState(
+                restarted_state = _HarnessToolState(
                     schemas=context_schemas + list(harness_schemas),
                     context_names=context_names,
                     handlers=handlers,
                     toolkit=toolkit,
                     suite_is_empty=suite_is_empty,
                 )
+                # The reads already served stay served: a fresh context re-enabling
+                # them only lets the model re-read the module from the start (the
+                # answers are identical, the context is not) -- measured: after a
+                # restart a 27b session spent its whole remaining budget on 13
+                # re-reads of chunks it had already seen and wrote nothing.
+                restarted_state.seen_context_calls = state.seen_context_calls
+                restarted_state.context_calls = state.context_calls
+                state = restarted_state
                 # The rebuilt conversation is new: its next record shows the
                 # full prompt again, like the very first turn.
                 sent_at = 0

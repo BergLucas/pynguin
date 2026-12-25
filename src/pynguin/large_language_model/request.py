@@ -39,6 +39,11 @@ class RenderedRequest:
     ``None`` omits the field from the request entirely, leaving the provider's
     default behaviour unchanged."""
 
+    reasoning_effort: str = ""
+    """The OpenAI-compatible reasoning effort parameter to send with the request.
+    This is the way to disable reasoning on servers that ignore ``enable_thinking``.
+    """
+
     def cache_key(self) -> str:
         """Computes a stable SHA-256 hash key of the request for caching.
 
@@ -52,6 +57,7 @@ class RenderedRequest:
             "max_tokens": self.max_tokens,
             "stop": self.stop,
             "enable_thinking": self.enable_thinking,
+            "reasoning_effort": self.reasoning_effort,
         }
         serialized = json.dumps(data, sort_keys=True)
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()

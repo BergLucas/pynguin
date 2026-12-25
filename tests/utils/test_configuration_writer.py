@@ -113,6 +113,7 @@ max_retries = 8
 request_timeout = 30.0
 max_request_time = 300.0
 enable_thinking = false
+reasoning_effort = ""
 temperature = 0.0
 sampling_seed = false
 cache_dir = "~/.cache/pynguin/llm"
@@ -392,8 +393,8 @@ def expected_txt(tmp_path):
  'min_remaining_budget_for_llm=45, max_context_chars=64000, '
  "context_representation=<ContextRepresentation.SOURCE: 'SOURCE'>, "
  'max_retries=8, request_timeout=30.0, max_request_time=300.0, '
- 'enable_thinking=False, temperature=0.0, sampling_seed=False, '
- "cache_dir='~/.cache/pynguin/llm', logos_n_templates=3, "
+ "enable_thinking=False, reasoning_effort='', temperature=0.0, "
+ "sampling_seed=False, cache_dir='~/.cache/pynguin/llm', logos_n_templates=3, "
  "logos_placeholder_init=<LogosPlaceholderInit.DEFAULT: 'DEFAULT'>, "
  "logos_seeding_mode=<LogosSeedingMode.INITIAL: 'INITIAL'>, "
  'logos_reinsertion_probability=0.0, logos_escalation_enabled=False, '

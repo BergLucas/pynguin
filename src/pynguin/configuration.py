@@ -1398,6 +1398,13 @@ class LLMConfiguration:
     entirely and leave the provider's default behaviour unchanged, e.g. for a
     non-reasoning model or a provider that rejects unknown ``extra_body`` keys."""
 
+    reasoning_effort: str = ""
+    """The OpenAI-compatible reasoning effort parameter sent with every request
+    when non-empty (``"none"``, ``"minimal"``, ``"low"``, ``"medium"``, ``"high"``,
+    ..., depending on the endpoint).  This is the reliable way to turn reasoning
+    off on an endpoint that ignores ``enable_thinking``.  Leave empty to omit the field,
+    e.g. for providers that reject unknown parameters."""
+
     temperature: float = 0.0
     """The sampling temperature of every LLM request built from a prompt template.
     The default of 0 makes the model choose its most likely answer; CodaMOSA sampled

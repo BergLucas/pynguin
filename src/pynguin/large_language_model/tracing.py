@@ -84,6 +84,10 @@ class CallUsage:
 
     input_tokens: int = 0
     output_tokens: int = 0
+    reasoning_tokens: int = 0
+    cache_read_tokens: int = 0
+    request_seconds: float = 0.0
+    finish_reason: str | None = None
     retries: int = 0
     error: str | None = None
     """The last error raised while sending the request, if any."""
@@ -108,6 +112,10 @@ class LLMCallRecord:
     latency_seconds: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
+    reasoning_tokens: int = 0
+    cache_read_tokens: int = 0
+    request_seconds: float = 0.0
+    finish_reason: str | None = None
     retries: int = 0
     outcome: CallOutcome = CallOutcome.FAILED
     error: str | None = None

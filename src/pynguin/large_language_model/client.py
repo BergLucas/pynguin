@@ -15,6 +15,7 @@ import asyncio
 import concurrent.futures
 import hashlib
 import logging
+import math
 import random
 import re
 import socket
@@ -174,6 +175,70 @@ def _run_coroutine_sync(coro: Coroutine[Any, Any, _T]) -> _T:
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(asyncio.run, coro).result()
+
+
+def _reasoning_text(message: Any) -> str:
+    """The reasoning (thinking) text of a response message, "" when it has none.
+
+    Args:
+        message: the response message.
+
+    Returns:
+        The reasoning text.
+    """
+    reasoning = getattr(message, "reasoning", None)
+    model_extra = getattr(message, "model_extra", None)
+
+    if reasoning is None and model_extra is not None:
+        reasoning = model_extra.get("reasoning")
+
+    return reasoning if isinstance(reasoning, str) else ""
+
+
+def _reasoning_tokens(usage: Any) -> int | None:
+    """The thinking tokens of a response's usage or None if it does not exist.
+
+    Args:
+        usage: The usage object.
+
+    Returns:
+        The reasoning token count.
+    """
+    details = getattr(usage, "completion_tokens_details", None)
+    reasoning_tokens = getattr(details, "reasoning_tokens", None)
+
+    return reasoning_tokens if isinstance(reasoning_tokens, int) else None
+
+
+def _estimated_reasoning_tokens(reasoning: str) -> int:
+    """The estimated thinking tokens from reasoning text.
+
+    Some OpenAI-compatible servers count thinking tokens in ``completion_tokens``
+    but report no counter for them, so the only account of the thinking of a model
+    is the ``reasoning`` text it returns. We estimate each token to be 4 characters.
+
+    Args:
+        reasoning: The reasoning text.
+
+    Returns:
+        The reasoning token count.
+    """
+    return math.ceil(len(reasoning) / 4) if reasoning else 0
+
+
+def _cached_tokens(usage: Any) -> int:
+    """The prompt tokens a response's usage reports as served from the cache.
+
+    Args:
+        usage: The usage object.
+
+    Returns:
+        The cached tokens or 0 when absent.
+    """
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached_tokens = getattr(details, "cached_tokens", None)
+
+    return cached_tokens if isinstance(cached_tokens, int) else 0
 
 
 class LLMClient(abc.ABC):
@@ -349,6 +414,8 @@ class OpenAIClient(LLMClient):
         self._retries = 0
         self._input_tokens = 0
         self._output_tokens = 0
+        self._reasoning_tokens = 0
+        self._cache_read_tokens = 0
         self._time_seconds = 0.0
         self._calls_with_no_python_code = 0
         self._is_cancelled = False
@@ -428,6 +495,8 @@ class OpenAIClient(LLMClient):
                 "retries": self._retries,
                 "input_tokens": self._input_tokens,
                 "output_tokens": self._output_tokens,
+                "reasoning_tokens": self._reasoning_tokens,
+                "cache_read_tokens": self._cache_read_tokens,
                 "time_seconds": self._time_seconds,
                 "calls_with_no_python_code": self._calls_with_no_python_code,
                 "logical_queries": self._logical_queries,
@@ -445,6 +514,8 @@ class OpenAIClient(LLMClient):
             self._cache_hits = 0
             self._input_tokens = 0
             self._output_tokens = 0
+            self._reasoning_tokens = 0
+            self._cache_read_tokens = 0
             self._time_seconds = 0.0
             self._calls_with_no_python_code = 0
 
@@ -485,6 +556,8 @@ class OpenAIClient(LLMClient):
             kwargs["seed"] = seed
         if timeout is not None:
             kwargs["timeout"] = timeout
+        if request.reasoning_effort:
+            kwargs["reasoning_effort"] = request.reasoning_effort
         if request.enable_thinking is not None:
             kwargs["extra_body"] = {
                 "chat_template_kwargs": {"enable_thinking": request.enable_thinking}
@@ -510,12 +583,25 @@ class OpenAIClient(LLMClient):
         call_usage: CallUsage | None = None,
     ) -> str | None:
         usage = getattr(response, "usage", None)
-        prompt_tokens = (getattr(usage, "prompt_tokens", 0) or 0) if usage is not None else 0
-        completion_tokens = (
-            (getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
-        )
 
-        content = response.choices[0].message.content
+        if usage is not None:
+            prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
+            completion_tokens = getattr(usage, "completion_tokens", 0) or 0
+            cache_read_tokens = _cached_tokens(usage)
+            reasoning_tokens = _reasoning_tokens(usage)
+        else:
+            prompt_tokens = 0
+            completion_tokens = 0
+            cache_read_tokens = 0
+            reasoning_tokens = None
+
+        message = response.choices[0].message
+
+        if reasoning_tokens is None:
+            reasoning_tokens = _estimated_reasoning_tokens(_reasoning_text(message))
+
+        content = message.content
+        finish_reason = getattr(response.choices[0], "finish_reason", None)
 
         has_no_code = False
         if content:
@@ -526,12 +612,19 @@ class OpenAIClient(LLMClient):
         with self._lock:
             self._input_tokens += prompt_tokens
             self._output_tokens += completion_tokens
+            self._reasoning_tokens += reasoning_tokens
+            self._cache_read_tokens += cache_read_tokens
             self._time_seconds += elapsed
             if has_no_code:
                 self._calls_with_no_python_code += 1
         if call_usage is not None:
             call_usage.input_tokens += prompt_tokens
             call_usage.output_tokens += completion_tokens
+            call_usage.reasoning_tokens += reasoning_tokens
+            call_usage.cache_read_tokens += cache_read_tokens
+            call_usage.request_seconds += elapsed
+            if finish_reason is not None:
+                call_usage.finish_reason = finish_reason
 
         cache_enabled = getattr(
             config.configuration.large_language_model, "enable_response_caching", False

@@ -22,6 +22,7 @@ import socket
 import threading
 import time
 from itertools import starmap
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import pynguin.configuration as config
@@ -276,6 +277,105 @@ def _estimated_reasoning_tokens(reasoning: str) -> int:
     return math.ceil(len(reasoning) / 4) if reasoning else 0
 
 
+class _StreamAccumulator:
+    """Folds the chunks of a streamed completion back into one response.
+
+    The OpenAI-compatible stream carries an answer in pieces: content and
+    reasoning text as deltas, tool calls as per-index fragments whose arguments
+    arrive in shards and sometime a final chunk holding only the usage.
+    """
+
+    @staticmethod
+    def _chunk_text(value: Any) -> str:
+        """The text of a streamed delta field, "" when the chunk carries none.
+
+        Args:
+            value: the value.
+
+        Returns:
+            The value if it is a str, "" otherwise.
+        """
+        return value if isinstance(value, str) else ""
+
+    def __init__(self) -> None:
+        """Starts an empty accumulation."""
+        self.content: list[str] = []
+        self.reasoning: list[str] = []
+        self.calls: dict[int, dict[str, str]] = {}
+        self.finish_reason: str | None = None
+        self.usage: Any = None
+        self.has_output = False
+
+    def feed(self, chunk: Any) -> None:
+        """Adds one stream chunk to the accumulation.
+
+        Args:
+            chunk: A chunk.
+        """
+        if getattr(chunk, "usage", None) is not None:
+            self.usage = chunk.usage
+
+        for choice in chunk.choices or []:
+            if choice.finish_reason:
+                self.finish_reason = choice.finish_reason
+
+            delta = choice.delta
+            if delta is None:
+                continue
+
+            text = self._chunk_text(getattr(delta, "content", None))
+            thought = self._chunk_text(getattr(delta, "reasoning", None))
+
+            if text or thought:
+                self.has_output = True
+
+            self.content.append(text)
+            self.reasoning.append(thought)
+
+            for call in getattr(delta, "tool_calls", None) or []:
+                self.has_output = True
+
+                index = getattr(call, "index", None) or 0
+                slot = self.calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+
+                if call.id:
+                    slot["id"] = call.id
+
+                function = getattr(call, "function", None)
+                if function is not None:
+                    slot["name"] += self._chunk_text(getattr(function, "name", None))
+                    slot["arguments"] += self._chunk_text(getattr(function, "arguments", None))
+
+    def response(self) -> Any:
+        """The accumulated answer, shaped like a non-streamed completion response.
+
+        Returns:
+            A non-streamed completion response.
+        """
+        calls = [
+            SimpleNamespace(
+                id=slot["id"] or f"call_{index}",
+                type="function",
+                function=SimpleNamespace(name=slot["name"], arguments=slot["arguments"]),
+            )
+            for index, slot in sorted(self.calls.items())
+        ]
+
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="".join(self.content) or None,
+                        reasoning="".join(self.reasoning) or None,
+                        tool_calls=calls or None,
+                    ),
+                    finish_reason=self.finish_reason,
+                )
+            ],
+            usage=self.usage,
+        )
+
+
 def _cached_tokens(usage: Any) -> int:
     """The prompt tokens a response's usage reports as served from the cache.
 
@@ -294,15 +394,17 @@ def _cached_tokens(usage: Any) -> int:
 class LLMClient(abc.ABC):
     """Abstract base class for LLM clients."""
 
-    @abc.abstractmethod
     def send(
         self,
         request: RenderedRequest,
         timeout: float | None = None,
         usage: CallUsage | None = None,
         deadline: float | None = None,
+        messages: list[dict] | None = None,
+        *,
+        stream: bool = False,
     ) -> str | None:
-        """Sends a rendered request to the LLM.
+        """Sends a rendered request to the LLM and returns its text content.
 
         Args:
             request: The request payload.
@@ -310,9 +412,66 @@ class LLMClient(abc.ABC):
                 ``request_timeout``; *None* uses the configured value.
             usage: Optional per-call usage that the client fills in.
             deadline: The deadline, or *None* for no deadline.
+            messages: The conversation to continue, in chat-completions format;
+                *None* sends the request's own messages.
+            stream: Whether to stream the answer to have a partial response in case of
+                timeout.
 
         Returns:
-            The LLM response content or None on failure.
+            The LLM response content or *None* on failure.
+
+        Raises:
+            UnsupportedClientFeatureError: If the request asks for a feature
+                this client does not support.
+        """
+        message = self.send_message(
+            request,
+            timeout=timeout,
+            usage=usage,
+            deadline=deadline,
+            messages=messages,
+            stream=stream,
+        )
+
+        if message is None:
+            return None
+
+        content = getattr(message, "content", None)
+
+        assert isinstance(content, str | None), "content should be a str"
+
+        return content
+
+    @abc.abstractmethod
+    def send_message(
+        self,
+        request: RenderedRequest,
+        timeout: float | None = None,
+        usage: CallUsage | None = None,
+        deadline: float | None = None,
+        messages: list[dict] | None = None,
+        *,
+        stream: bool = False,
+    ) -> Any | None:
+        """Sends a rendered request to the LLM and returns the assistant message.
+
+        Args:
+            request: The request payload.
+            timeout: Per-attempt timeout in seconds overriding the configured
+                ``request_timeout``; *None* uses the configured value.
+            usage: Optional per-call usage that the client fills in.
+            deadline: The deadline, or *None* for no deadline.
+            messages: The conversation to continue, in chat-completions format;
+                *None* sends the request's own messages.
+            stream: Whether to stream the answer to have a partial response in case of
+                timeout.
+
+        Returns:
+            The assistant message, or *None* on failure.
+
+        Raises:
+            UnsupportedClientFeatureError: If the request asks for a feature
+                this client does not support.
         """
 
     async def send_async(
@@ -332,10 +491,17 @@ class LLMClient(abc.ABC):
             deadline: The deadline, or *None* for no deadline.
 
         Returns:
-            The LLM response content or None on failure.
+            The LLM response content or *None* on failure.
         """
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self.send, request)
+        return await loop.run_in_executor(
+            None,
+            self.send,
+            request,
+            timeout,
+            usage,
+            deadline,
+        )
 
     async def send_batch_async(
         self,
@@ -653,7 +819,21 @@ class OpenAIClient(LLMClient):
         response: Any,
         elapsed: float,
         call_usage: CallUsage | None = None,
-    ) -> str | None:
+        *,
+        cache: bool = True,
+    ) -> Any:
+        """Records one response's usage and returns its assistant message.
+
+        Args:
+            request: The RenderedRequest that was sent.
+            response: The completion response.
+            elapsed: Wall-clock seconds the endpoint spent answering.
+            call_usage: Optional per-call usage to fill in.
+            cache: Whether a text answer may be written to the response cache.
+
+        Returns:
+            The assistant message (content and/or tool calls).
+        """
         usage = getattr(response, "usage", None)
 
         if usage is not None:
@@ -689,6 +869,7 @@ class OpenAIClient(LLMClient):
             self._time_seconds += elapsed
             if has_no_code:
                 self._calls_with_no_python_code += 1
+
         if call_usage is not None:
             call_usage.input_tokens += prompt_tokens
             call_usage.output_tokens += completion_tokens
@@ -701,10 +882,77 @@ class OpenAIClient(LLMClient):
         cache_enabled = getattr(
             config.configuration.large_language_model, "enable_response_caching", False
         )
-        if cache_enabled and content is not None:
+        if cache and cache_enabled and content is not None:
             self._cache.set(request, content)
 
-        return content
+        return message
+
+    def _send_streamed_attempt(
+        self,
+        request: RenderedRequest,
+        kwargs: dict[str, Any],
+        start_time: float,
+        usage: CallUsage | None,
+        deadline: float | None = None,
+    ) -> Any:
+        """Runs one streamed attempt and folds its chunks into one answer.
+
+        A stream that dies before it produced anything re-raises: nothing was
+        learned, so the caller's retry policy decides. A stream that dies after
+        partial output is not worth retrying: the endpoint was alive and
+        answering, and the conversation rather needs the part generated (a
+        cut-off turn continues from its own text), so the partial answer is
+        recorded and returned. The reading also stops at the deadline, keeping
+        the same promise the non-streamed clamped timeouts make.
+
+        Args:
+            request: The RenderedRequest payload.
+            kwargs: The built chat-completions arguments (sans stream flags).
+            start_time: ``time.perf_counter()`` of the attempt's start.
+            usage: The per-call usage to fill in, or *None*.
+            deadline: The wall-clock deadline, or *None* for no deadline.
+
+        Returns:
+            The assistant message (content and/or tool calls).
+
+        Raises:
+            Exception: Whatever the stream raised before any output.
+        """
+        accumulator = _StreamAccumulator()
+
+        interrupted: Exception | None = None
+        try:
+            with self._client.chat.completions.create(
+                **kwargs,
+                stream=True,
+                stream_options={"include_usage": True},
+            ) as stream:
+                for chunk in stream:
+                    accumulator.feed(chunk)
+                    if (left := _time_to_deadline(deadline)) is not None and left <= 0:
+                        interrupted = TimeoutError("The search budget ended mid-stream.")
+                        break
+        except Exception as error:
+            if not accumulator.has_output:
+                raise
+            interrupted = error
+
+        if interrupted is not None and not accumulator.has_output:
+            raise interrupted
+
+        if interrupted is not None and usage is not None:
+            usage.error = repr(interrupted)
+            usage.timed_out = self.is_timeout_error(interrupted)
+
+        elapsed = time.perf_counter() - start_time
+
+        return self._record_response(
+            request,
+            accumulator.response(),
+            elapsed,
+            usage,
+            cache=False,
+        )
 
     def _handle_retry_error(
         self,
@@ -788,13 +1036,16 @@ class OpenAIClient(LLMClient):
         """
         await asyncio.sleep(seconds)
 
-    def send(  # noqa: C901, PLR0914, PLR0915
+    def send_message(  # noqa: C901, PLR0914, PLR0915
         self,
         request: RenderedRequest,
         timeout: float | None = None,
         usage: CallUsage | None = None,
         deadline: float | None = None,
-    ) -> str | None:
+        messages: list[dict] | None = None,
+        *,
+        stream: bool = False,
+    ) -> Any | None:
         """Sends a query to OpenAI with retry policy, timeout, and usage tracking.
 
         Args:
@@ -803,10 +1054,16 @@ class OpenAIClient(LLMClient):
                 ``request_timeout``; *None* uses the configured value.
             usage: Optional per-call usage that the client fills in.
             deadline: The wall-clock deadline, or *None* for no deadline.
+            messages: The conversation to continue; *None* sends the request's
+                own messages, which may then be response-cached.
+            stream: Whether to stream the answer to have a partial response in case of
+                timeout.
 
         Returns:
-            The response string, or None if failed.
+            The assistant message (content and/or tool calls), or *None* if failed.
         """
+        cached_only = messages is None
+
         with self._lock:
             self._logical_queries += 1
 
@@ -818,12 +1075,16 @@ class OpenAIClient(LLMClient):
             _logger.info("Search budget used up, not sending the LLM request.")
             return None
 
-        if getattr(config.configuration.large_language_model, "enable_response_caching", False):
+        if cached_only and getattr(
+            config.configuration.large_language_model,
+            "enable_response_caching",
+            False,
+        ):
             cached = self._cache.get(request)
             if cached is not None:
                 with self._lock:
                     self._cache_hits += 1
-                return cached
+                return SimpleNamespace(content=cached, reasoning=None, tool_calls=None)
 
         max_attempts = config.configuration.large_language_model.max_retries
         base_backoff = 2.0
@@ -852,11 +1113,30 @@ class OpenAIClient(LLMClient):
 
             try:
                 kwargs = self._build_request_kwargs(request, temperature, attempt_timeout, seed)
+                if messages is not None:
+                    kwargs["messages"] = messages
+
                 with self._lock:
                     self._endpoint_requests += 1
+
+                if stream:
+                    return self._send_streamed_attempt(
+                        request,
+                        kwargs,
+                        start_time,
+                        usage,
+                        deadline,
+                    )
+
                 response = self._client.chat.completions.create(**kwargs)
                 elapsed = time.perf_counter() - start_time
-                return self._record_response(request, response, elapsed, usage)
+                return self._record_response(
+                    request,
+                    response,
+                    elapsed,
+                    usage,
+                    cache=cached_only,
+                )
             except Exception as exc:  # noqa: BLE001
                 if self._is_cancelled:
                     return None
@@ -971,7 +1251,8 @@ class OpenAIClient(LLMClient):
                     self._endpoint_requests += 1
                 response = await self.async_client.chat.completions.create(**kwargs)
                 elapsed = time.perf_counter() - start_time
-                return self._record_response(request, response, elapsed, usage)
+                message = self._record_response(request, response, elapsed, usage)
+                return message.content
             except Exception as exc:  # noqa: BLE001
                 if self._is_cancelled:
                     return None

@@ -20,6 +20,10 @@ class CannotInstrumentCompiledModuleError(PynguinException):
     """Raised when the SUT is a compiled C-extension or non-FileLoader module."""
 
 
+class UnsupportedClientFeatureError(PynguinException):
+    """Raised when an LLM client is asked for a feature it lacks."""
+
+
 class ConfigurationException(BaseException):
     """An exception type that's raised if the generator has no proper configuration."""
 

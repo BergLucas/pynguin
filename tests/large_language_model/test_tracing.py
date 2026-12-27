@@ -343,7 +343,7 @@ def test_query_batch_writes_one_record_per_prompt(agent, trace_dir, monkeypatch)
     agent.cache = MagicMock()
     agent.cache.get.side_effect = ["cached", None, None]
 
-    async def fake_send(request, timeout=None, usage=None):  # noqa: ARG001
+    async def fake_send(request, timeout=None, usage=None, deadline=None):  # noqa: ARG001
         await asyncio.sleep(0)
         if request.messages[-1]["content"] == "c":
             raise TimeoutError("slow")

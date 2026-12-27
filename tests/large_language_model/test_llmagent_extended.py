@@ -617,7 +617,7 @@ def test_query_batch_keeps_successful_responses_and_tokens(monkeypatch):
     )
     agent = LLMAgent()
 
-    async def fake_send_async(request, timeout=None, usage=None):  # noqa: ARG001
+    async def fake_send_async(request, timeout=None, usage=None, deadline=None):  # noqa: ARG001
         await asyncio.sleep(0)
         if request.messages[-1]["content"] == "p1":
             raise TimeoutError("Request timed out.")

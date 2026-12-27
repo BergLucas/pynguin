@@ -177,6 +177,56 @@ def _run_coroutine_sync(coro: Coroutine[Any, Any, _T]) -> _T:
         return pool.submit(asyncio.run, coro).result()
 
 
+def _time_to_deadline(deadline: float | None) -> float | None:
+    """Seconds until a wall-clock deadline.
+
+    Args:
+        deadline: The wall-clock deadline, or *None* for no deadline.
+
+    Returns:
+        The seconds left, or *None* when no deadline applies.
+    """
+    if deadline is None:
+        return None
+
+    return deadline - time.monotonic()
+
+
+def _clamp_to_deadline(timeout: float | None, deadline: float | None) -> float | None:
+    """Shrink a per-attempt timeout so an attempt never ends past the deadline.
+
+    Args:
+        timeout: The per-attempt timeout, or *None* for the SDK default.
+        deadline: The wall-clock deadline, or *None* for no deadline.
+
+    Returns:
+        The clamped timeout, *None* when no deadline applies, or a negative
+        number when the deadline has passed.
+    """
+    left = _time_to_deadline(deadline)
+
+    if left is None:
+        return timeout
+
+    return left if timeout is None else min(timeout, left)
+
+
+def _retry_ends_past_deadline(wait: float, deadline: float | None) -> bool:
+    """Whether waiting ``wait`` seconds for a retry would pass the deadline.
+
+    Args:
+        wait: The wait seconds.
+        deadline: The wall-clock deadline, or *None* for no deadline.
+
+    Returns:
+        *True* if waiting ``wait`` seconds for a retry would pass the deadline,
+        False otherwise
+    """
+    left = _time_to_deadline(deadline)
+
+    return left is not None and wait >= left
+
+
 def _reasoning_text(message: Any) -> str:
     """The reasoning (thinking) text of a response message, "" when it has none.
 
@@ -250,6 +300,7 @@ class LLMClient(abc.ABC):
         request: RenderedRequest,
         timeout: float | None = None,
         usage: CallUsage | None = None,
+        deadline: float | None = None,
     ) -> str | None:
         """Sends a rendered request to the LLM.
 
@@ -258,6 +309,7 @@ class LLMClient(abc.ABC):
             timeout: Per-attempt timeout in seconds overriding the configured
                 ``request_timeout``; *None* uses the configured value.
             usage: Optional per-call usage that the client fills in.
+            deadline: The deadline, or *None* for no deadline.
 
         Returns:
             The LLM response content or None on failure.
@@ -268,6 +320,7 @@ class LLMClient(abc.ABC):
         request: RenderedRequest,
         timeout: float | None = None,
         usage: CallUsage | None = None,
+        deadline: float | None = None,
     ) -> str | None:
         """Sends a rendered request asynchronously to the LLM.
 
@@ -276,6 +329,7 @@ class LLMClient(abc.ABC):
             timeout: Per-attempt timeout in seconds overriding the configured
                 ``request_timeout``; *None* uses the configured value.
             usage: Optional per-call usage that the client fills in.
+            deadline: The deadline, or *None* for no deadline.
 
         Returns:
             The LLM response content or None on failure.
@@ -289,6 +343,7 @@ class LLMClient(abc.ABC):
         timeout: float | None = None,
         max_concurrency: int | None = None,
         usages: list[CallUsage] | None = None,
+        deadline: float | None = None,
     ) -> list[str | None]:
         """Sends a batch of requests concurrently with bounded concurrency.
 
@@ -300,6 +355,7 @@ class LLMClient(abc.ABC):
                 the configured ``max_concurrency``.
             usages: Optional per-request usages, parallel to ``requests``, that the
                 client fills in.
+            deadline: The wall-clock deadline, or *None* for no deadline.
 
         Returns:
             List of LLM response strings in the same order as the requests. A request
@@ -319,8 +375,17 @@ class LLMClient(abc.ABC):
         async def _send_one(req: RenderedRequest, usage: CallUsage | None) -> str | None:
             async with semaphore:
                 if usage is None:
-                    return await self.send_async(req, timeout=timeout)
-                return await self.send_async(req, timeout=timeout, usage=usage)
+                    return await self.send_async(
+                        req,
+                        timeout=timeout,
+                        deadline=deadline,
+                    )
+                return await self.send_async(
+                    req,
+                    timeout=timeout,
+                    usage=usage,
+                    deadline=deadline,
+                )
 
         request_usages: list[CallUsage | None] = (
             list(usages) if usages is not None else [None] * len(requests)
@@ -352,6 +417,7 @@ class LLMClient(abc.ABC):
         requests: list[RenderedRequest],
         timeout: float | None = None,
         max_concurrency: int | None = None,
+        deadline: float | None = None,
     ) -> list[str | None]:
         """Sends a batch of requests concurrently from synchronous code.
 
@@ -361,12 +427,18 @@ class LLMClient(abc.ABC):
                 ``request_timeout``; *None* uses the configured value.
             max_concurrency: Maximum number of concurrent requests. Defaults to
                 the configured ``max_concurrency``.
+            deadline: The wall-clock deadline, or *None* for no deadline.
 
         Returns:
             List of LLM response strings in the same order as the requests.
         """
         return _run_coroutine_sync(
-            self.send_batch_async(requests, timeout=timeout, max_concurrency=max_concurrency)
+            self.send_batch_async(
+                requests,
+                timeout=timeout,
+                max_concurrency=max_concurrency,
+                deadline=deadline,
+            )
         )
 
     @abc.abstractmethod
@@ -716,11 +788,12 @@ class OpenAIClient(LLMClient):
         """
         await asyncio.sleep(seconds)
 
-    def send(  # noqa: C901
+    def send(  # noqa: C901, PLR0914, PLR0915
         self,
         request: RenderedRequest,
         timeout: float | None = None,
         usage: CallUsage | None = None,
+        deadline: float | None = None,
     ) -> str | None:
         """Sends a query to OpenAI with retry policy, timeout, and usage tracking.
 
@@ -729,6 +802,7 @@ class OpenAIClient(LLMClient):
             timeout: Per-attempt timeout in seconds overriding the configured
                 ``request_timeout``; *None* uses the configured value.
             usage: Optional per-call usage that the client fills in.
+            deadline: The wall-clock deadline, or *None* for no deadline.
 
         Returns:
             The response string, or None if failed.
@@ -737,6 +811,11 @@ class OpenAIClient(LLMClient):
             self._logical_queries += 1
 
         if self._is_cancelled:
+            return None
+
+        left = _time_to_deadline(deadline)
+        if left is not None and left <= 0:
+            _logger.info("Search budget used up, not sending the LLM request.")
             return None
 
         if getattr(config.configuration.large_language_model, "enable_response_caching", False):
@@ -765,8 +844,14 @@ class OpenAIClient(LLMClient):
 
         for attempt in range(1, max_attempts + 1):
             start_time = time.perf_counter()
+
+            attempt_timeout = _clamp_to_deadline(timeout, deadline)
+            if attempt_timeout is not None and attempt_timeout < 0:
+                _logger.info("Search budget used up, giving up the LLM request.")
+                return None
+
             try:
-                kwargs = self._build_request_kwargs(request, temperature, timeout, seed)
+                kwargs = self._build_request_kwargs(request, temperature, attempt_timeout, seed)
                 with self._lock:
                     self._endpoint_requests += 1
                 response = self._client.chat.completions.create(**kwargs)
@@ -806,16 +891,24 @@ class OpenAIClient(LLMClient):
                     timeout=timeout,
                     usage=usage,
                 )
+
+                if _retry_ends_past_deadline(wait, deadline):
+                    _logger.info(
+                        "Search budget used up, not retrying the LLM request.",
+                    )
+                    return None
+
                 if self._wait_before_retry(wait):
                     return None
 
         return None
 
-    async def send_async(
+    async def send_async(  # noqa: C901, PLR0914, PLR0915
         self,
         request: RenderedRequest,
         timeout: float | None = None,
         usage: CallUsage | None = None,
+        deadline: float | None = None,
     ) -> str | None:
         """Sends a query asynchronously to OpenAI with retry policy, timeout, and usage tracking.
 
@@ -824,6 +917,7 @@ class OpenAIClient(LLMClient):
             timeout: Per-attempt timeout in seconds overriding the configured
                 ``request_timeout``; *None* uses the configured value.
             usage: Optional per-call usage that the client fills in.
+            deadline: The wall-clock deadline, or *None* for no deadline.
 
         Returns:
             The response string, or None if failed.
@@ -832,6 +926,11 @@ class OpenAIClient(LLMClient):
             self._logical_queries += 1
 
         if self._is_cancelled:
+            return None
+
+        left = _time_to_deadline(deadline)
+        if left is not None and left <= 0:
+            _logger.info("Search budget used up, not sending the LLM request.")
             return None
 
         if getattr(config.configuration.large_language_model, "enable_response_caching", False):
@@ -860,8 +959,14 @@ class OpenAIClient(LLMClient):
 
         for attempt in range(1, max_attempts + 1):
             start_time = time.perf_counter()
+
+            attempt_timeout = _clamp_to_deadline(timeout, deadline)
+            if attempt_timeout is not None and attempt_timeout < 0:
+                _logger.info("Search budget used up, giving up the LLM request.")
+                return None
+
             try:
-                kwargs = self._build_request_kwargs(request, temperature, timeout, seed)
+                kwargs = self._build_request_kwargs(request, temperature, attempt_timeout, seed)
                 with self._lock:
                     self._endpoint_requests += 1
                 response = await self.async_client.chat.completions.create(**kwargs)
@@ -901,6 +1006,13 @@ class OpenAIClient(LLMClient):
                     timeout=timeout,
                     usage=usage,
                 )
+
+                if _retry_ends_past_deadline(wait, deadline):
+                    _logger.info(
+                        "Search budget used up, not retrying the LLM request.",
+                    )
+                    return None
+
                 await self._wait_before_retry_async(wait)
 
         return None

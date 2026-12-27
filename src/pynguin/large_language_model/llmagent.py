@@ -489,6 +489,7 @@ class LLMAgent:  # noqa: PLR0904
 
         self._client = OpenAIClient()
         self.cache = self._client.cache
+        self._search_deadline: float | None = None
 
     @property
     def llm_calls_counter(self) -> int:
@@ -583,6 +584,17 @@ class LLMAgent:  # noqa: PLR0904
         if hasattr(self, "_client") and hasattr(self._client, "cancel_all"):
             self._client.cancel_all()
 
+    def set_search_deadline(self, deadline: float | None) -> None:
+        """Set the wall-clock deadline of the running search.
+
+        Every LLM request this agent sends afterwards clamps its timeout to the
+        time left and starts nothing new once the deadline has passed.
+
+        Args:
+            deadline: The wall-clock deadline, or *None* for no deadline.
+        """
+        self._search_deadline = deadline
+
     def _sync_usage(self) -> None:
         """Copies the client's cumulative usage into the agent's counters."""
         usage = self._client.get_usage()
@@ -665,7 +677,11 @@ class LLMAgent:  # noqa: PLR0904
         response_text: str | None = None
 
         try:
-            response_text = self._client.send(request, usage=usage)
+            response_text = self._client.send(
+                request,
+                usage=usage,
+                deadline=self._search_deadline,
+            )
 
             if response_text:
                 save_prompt_info_to_file(prompt_text, response_text)
@@ -724,7 +740,11 @@ class LLMAgent:  # noqa: PLR0904
         response_text: str | None = None
 
         try:
-            response_text = await self._client.send_async(request, usage=usage)
+            response_text = await self._client.send_async(
+                request,
+                usage=usage,
+                deadline=self._search_deadline,
+            )
 
             if response_text:
                 save_prompt_info_to_file(prompt_text, response_text)
@@ -777,7 +797,10 @@ class LLMAgent:  # noqa: PLR0904
 
         try:
             results = await self._client.send_batch_async(
-                uncached_requests, max_concurrency=max_concurrency, usages=usages
+                uncached_requests,
+                max_concurrency=max_concurrency,
+                usages=usages,
+                deadline=self._search_deadline,
             )
             for idx, res, req in zip(uncached_indices, results, uncached_requests, strict=False):
                 responses[idx] = res

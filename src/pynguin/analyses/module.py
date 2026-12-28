@@ -617,6 +617,11 @@ class TestCluster(abc.ABC):  # noqa: PLR0904
 
     @property
     @abc.abstractmethod
+    def analysed_modules(self) -> dict[str, ModuleType]:
+        """Provides the modules analysed for the module under test."""
+
+    @property
+    @abc.abstractmethod
     def linenos(self) -> int:
         """Provide the number of source code lines."""
 
@@ -897,6 +902,7 @@ class ModuleTestCluster(TestCluster):  # noqa: PLR0904
         # Whether the SUT or any of its transitive imports uses Python's random module.
         self.sut_uses_random: bool = False
         self.__external_imports: OrderedSet[str] = OrderedSet()
+        self.__analysed_modules: dict[str, ModuleType] = {}
 
     def _setup_generator_selection(self) -> GeneratorProvider:
         if (
@@ -1017,6 +1023,10 @@ class ModuleTestCluster(TestCluster):  # noqa: PLR0904
             The type system.
         """
         return self.__type_system
+
+    @property
+    def analysed_modules(self) -> dict[str, ModuleType]:  # noqa: D102
+        return self.__analysed_modules
 
     @property
     def linenos(self) -> int:  # noqa: D102
@@ -1226,6 +1236,10 @@ class FilteredModuleTestCluster(TestCluster):  # noqa: PLR0904
     @property
     def type_system(self) -> TypeSystem:  # noqa: D102
         return self.__delegate.type_system
+
+    @property
+    def analysed_modules(self) -> dict[str, ModuleType]:  # noqa: D102
+        return self.__delegate.analysed_modules
 
     def update_return_type(  # noqa: D102
         self, accessible: GenericCallableAccessibleObject, new_type: ProperType
@@ -2163,6 +2177,7 @@ def __resolve_dependencies(
     LOGGER.info("Classes:   %5i", len(seen_classes))
     _handle_c_modules(dangerous_c_modules)
 
+    test_cluster.analysed_modules.update({module.__name__: module for module in seen_modules})
     test_cluster.type_system.push_attributes_down()
 
 

@@ -1075,10 +1075,14 @@ class OpenAIClient(LLMClient):
             _logger.info("Search budget used up, not sending the LLM request.")
             return None
 
-        if cached_only and getattr(
-            config.configuration.large_language_model,
-            "enable_response_caching",
-            False,
+        if (
+            cached_only
+            and request.tools is None
+            and getattr(
+                config.configuration.large_language_model,
+                "enable_response_caching",
+                False,
+            )
         ):
             cached = self._cache.get(request)
             if cached is not None:
@@ -1115,6 +1119,9 @@ class OpenAIClient(LLMClient):
                 kwargs = self._build_request_kwargs(request, temperature, attempt_timeout, seed)
                 if messages is not None:
                     kwargs["messages"] = messages
+                if request.tools:
+                    kwargs["tools"] = request.tools
+                    kwargs["tool_choice"] = "auto"
 
                 with self._lock:
                     self._endpoint_requests += 1
@@ -1135,7 +1142,7 @@ class OpenAIClient(LLMClient):
                     response,
                     elapsed,
                     usage,
-                    cache=cached_only,
+                    cache=cached_only and request.tools is None,
                 )
             except Exception as exc:  # noqa: BLE001
                 if self._is_cancelled:

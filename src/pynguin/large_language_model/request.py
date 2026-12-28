@@ -39,6 +39,10 @@ class RenderedRequest:
     ``None`` omits the field from the request entirely, leaving the provider's
     default behaviour unchanged."""
 
+    tools: list[dict] | None = None
+    """The tools the model may call in OpenAI function-calling format, or None for a
+    request without tools."""
+
     reasoning_effort: str = ""
     """The OpenAI-compatible reasoning effort parameter to send with the request.
     This is the way to disable reasoning on servers that ignore ``enable_thinking``.
@@ -57,6 +61,7 @@ class RenderedRequest:
             "max_tokens": self.max_tokens,
             "stop": self.stop,
             "enable_thinking": self.enable_thinking,
+            "tools": self.tools,
             "reasoning_effort": self.reasoning_effort,
         }
         serialized = json.dumps(data, sort_keys=True)

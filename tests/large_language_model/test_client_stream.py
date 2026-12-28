@@ -63,6 +63,7 @@ def _request() -> RenderedRequest:
         messages=[{"role": "user", "content": "hi"}],
         model="test-model",
         temperature=0.0,
+        tools=[{"type": "function", "function": {"name": "t"}}],
     )
 
 

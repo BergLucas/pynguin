@@ -81,29 +81,6 @@ NO_BLOCK = (
     "announces the tests commits nothing."
 )
 
-ESCAPE = (
-    " You have now tried this twice without writing the block. Do it differently: "
-    "add the tests one function at a time with replace_test(name=..., code=...), "
-    "which takes the function source as an argument, no code block needed, then "
-    "call submit_suite."
-)
-
-NEVER_SUBMITTED = (
-    "You have not submitted any test yet, so nothing was ever run or measured: that "
-    "answer ends a run with no evidence it could have gone further. Write one test "
-    "with replace_test(name, code) and run it with submit_suite now."
-)
-
-BANKED = (
-    " You have a banked half-suite from a cut-off answer: call use_backup"
-    " instead of writing it again."
-)
-
-NUDGE = (
-    "\nNext concrete step: call submit_suite now to run these 3 unrun edits. Their "
-    "failures and coverage are what your next edits should be based on."
-)
-
 SUITE_EMPTY = (
     "read_suite: your suite is empty. Write the first test with replace_test(name, "
     "code) then submit_suite to run it."
@@ -542,9 +519,11 @@ def test_write_suite_without_a_block_is_refused(conversation):
     assert write() == NO_BLOCK
     assert conversation.suite_source == "def test_a():\n    pass\n"
     conversation.last_answer = "still nothing"
-    assert write() == NO_BLOCK + ESCAPE
+    assert write() == NO_BLOCK
+    assert conversation.empty_commit_streak == 2
     conversation.last_answer = "```python\ndef test_b():\n    pass\n```"
     assert write() == WRITE_STORED
+    assert conversation.empty_commit_streak == 0
     conversation.last_answer = "nothing again"
     assert write() == NO_BLOCK
 
@@ -710,22 +689,6 @@ def test_edit_takes_a_single_step_object(conversation):
         "edit: applied 1 edit. Call submit_suite to run the suite again."
     )
     assert conversation.suite_source == "import math as np\n"
-
-
-def test_the_edit_tools_nudge_after_three_unrun_edits(conversation):
-    replace = ReplaceTestTool(conversation)
-    plain = (
-        "replace_test: added {}, your suite has {} test functions. Call submit_suite to run them."
-    )
-
-    for i in range(tools_module._UNRUN_EDIT_NUDGE - 1):
-        code = f"def test_{i}():\n    pass\n"
-
-        assert replace(name=f"test_{i}", code=code) == plain.format(f"test_{i}", i + 1)
-
-    code = "def test_2():\n    pass\n"
-
-    assert replace(name="test_2", code=code) == plain.format("test_2", 3) + NUDGE
 
 
 def test_the_backup_is_banked_from_a_cut_off_block(conversation):
@@ -1003,57 +966,3 @@ def test_budget_left_reports_the_budget_and_speed():
         "budget_left: 100 of the budget's seconds are left; speed unknown (no"
         " completed LLM call yet)."
     )
-
-
-def test_the_finish_guard_refuses_to_end_an_unmeasured_session(conversation):
-    for _ in range(tools_module._MAX_EMPTY_SESSION_REFUSALS):
-        assert conversation.finish_guard() == NEVER_SUBMITTED
-
-    assert conversation.finish_guard() is None
-
-
-def test_a_banked_backup_is_offered_by_the_empty_session_guard(conversation):
-    conversation.backup = "def test_a():\n    ass"
-
-    assert conversation.finish_guard() == NEVER_SUBMITTED + BANKED
-
-
-def test_the_finish_guard_judges_the_last_run(conversation):
-    conversation.pytest_runs = 1
-    conversation.last_run = {
-        "exit": 1,
-        "percent": 40.0,
-        "outcomes": {"test_a": "FAILED"},
-        "output": "",
-    }
-    guard = conversation.finish_guard
-    assert guard() == (
-        "1 of your tests failed in the last pytest run (test_a). Fix them "
-        "with replace_test(name, code) and submit_suite again. If a test "
-        "asserts behaviour the module truly does not have, delete it. When "
-        "everything runs and you cannot raise the coverage further, answer "
-        "without a tool call once more to end the session."
-    )
-
-    conversation.guard_refusals = tools_module._MAX_GUARD_REFUSALS + 5
-    assert guard() is None
-
-    conversation.last_run = {
-        "exit": 0,
-        "percent": 62.0,
-        "outcomes": {"test_a": "PASSED"},
-        "output": "",
-    }
-    conversation.guard_refusals = 0
-    assert guard() == (
-        "The last pytest run covered 62% of the module. If you are confident "
-        "nothing more can be covered, answer without a tool call once more "
-        "to end the session. Otherwise check get_coverage_overview for the "
-        "callables still uncovered and write tests for them."
-    )
-
-
-def test_the_finish_guard_ends_a_dead_session(conversation):
-    conversation.deadline = time.monotonic() - 1
-
-    assert conversation.finish_guard() is None

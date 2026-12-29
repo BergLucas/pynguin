@@ -60,18 +60,6 @@ _NO_TESTS_MESSAGE = (
 
 _BLOCK_FENCE = re.compile(r"^[ \t]*```[ \t]*[A-Za-z0-9_+-]*[ \t]*$", re.MULTILINE)
 
-_UNRUN_EDIT_NUDGE = 3
-_MAX_GUARD_REFUSALS = 2
-_MAX_EMPTY_SESSION_REFUSALS = 5
-_MAX_EMPTY_COMMIT_REFUSALS = 2
-
-_EMPTY_COMMIT_ESCAPE = (
-    "You have now tried this twice without writing the block. Do it "
-    "differently: add the tests one function at a time with "
-    "replace_test(name=..., code=...), which takes the function source as an "
-    "argument, no code block needed, then call submit_suite."
-)
-
 _COLLECTION_ERROR_RECIPE = (
     "A collection error means pytest could not even import your file, so "
     "none of your tests ran. Fix the syntax error the traceback names, or, "
@@ -448,8 +436,8 @@ class Conversation:
     """The suite state one test-generation conversation shares.
 
     The model's current answer, the suite source, the coverage report of the
-    last run, and the counters the finish_guard judges the model's attempt to
-    end against.
+    last run, and the counters the conversation guards judge the model's
+    attempts against.
     """
 
     def __init__(self, deadline: float | None = None) -> None:
@@ -471,8 +459,8 @@ class Conversation:
         self.pytest_dir: Path | None = None
         self.unrun_edits = 0
         self.empty_commit_streak = 0
-        self.guard_refusals = 0
         self.speed: float | None = None
+        self.ended = False
 
     def bank_backup(self, text: str) -> bool:
         """Keeps the suite text of an answer that was cut off mid generation.
@@ -491,78 +479,6 @@ class Conversation:
         self.backup = block
 
         return True
-
-    def submit_guard(self, message: str) -> str:
-        """Counts one suite edit and pushes the model to submit past a bound.
-
-        Args:
-            message: The edit tool's result message.
-
-        Returns:
-            The message, with a stronger submit instruction when edits piled up.
-        """
-        self.unrun_edits += 1
-
-        if self.unrun_edits >= _UNRUN_EDIT_NUDGE:
-            return (
-                f"{message}\nNext concrete step: call submit_suite now to run "
-                f"these {self.unrun_edits} unrun edits. Their failures and "
-                "coverage are what your next edits should be based on."
-            )
-
-        return message
-
-    def finish_guard(self) -> str | None:
-        """Judges the model's attempt to end the conversation with a plain answer.
-
-        Returns:
-            None to end the conversation, or the message the model gets back.
-        """
-        deadline = self.deadline
-        if deadline is not None and deadline - time.monotonic() <= 0:
-            return None
-
-        self.guard_refusals += 1
-        empty = self.pytest_runs == 0
-
-        if self.guard_refusals > (_MAX_EMPTY_SESSION_REFUSALS if empty else _MAX_GUARD_REFUSALS):
-            return None
-
-        if empty:
-            banked = (
-                " You have a banked half-suite from a cut-off answer: call "
-                "use_backup instead of writing it again."
-                if self.backup.strip()
-                else ""
-            )
-            return (
-                "You have not submitted any test yet, so nothing was ever run "
-                "or measured: that answer ends a run with no evidence it could "
-                "have gone further. Write one test with replace_test(name, "
-                "code) and run it with submit_suite now." + banked
-            )
-
-        run = self.last_run
-        outcomes: dict[str, str] = run.get("outcomes") or {}
-        failed = [name for name, status in outcomes.items() if status in {"FAILED", "ERROR"}]
-
-        if failed:
-            return (
-                f"{len(failed)} of your tests failed in the last pytest run "
-                f"({', '.join(failed[:5])}). Fix them with replace_test(name, "
-                "code) and submit_suite again. If a test asserts behaviour the "
-                "module truly does not have, delete it. When everything runs "
-                "and you cannot raise the coverage further, answer without a "
-                "tool call once more to end the session."
-            )
-
-        return (
-            f"The last pytest run covered {run.get('percent', 0):.0f}% of the "
-            "module. If you are confident nothing more can be covered, answer "
-            "without a tool call once more to end the session. Otherwise check "
-            "get_coverage_overview for the callables still uncovered and write "
-            "tests for them."
-        )
 
 
 def _run_suite(conversation: Conversation) -> str:
@@ -929,16 +845,20 @@ class Tool(Protocol):
 
     The schema is what the model is offered: calling the tool with the
     JSON-decoded arguments of a model's call returns the result message for
-    the model, errors described to it rather than raised.
+    the model, errors described to it rather than raised. The signature is
+    deliberately wider than every tool's own: a call with arguments the tool
+    does not take raises TypeError, which the caller answers as the tool's
+    error rather than letting it escape the conversation.
     """
 
     schema: dict[str, Any]
 
-    def __call__(self, **arguments: Any) -> str:
+    def __call__(self, *args: Any, **kwargs: Any) -> str:
         """Answers one call of this tool with the model's JSON arguments.
 
         Args:
-            **arguments: The model's JSON-decoded arguments.
+            *args: Not used; model calls always arrive as keyword arguments.
+            **kwargs: The model's JSON-decoded arguments.
 
         Returns:
             The result message for the model, or an error description.
@@ -1701,17 +1621,13 @@ class WriteSuiteTool:
 
         if not source.strip():
             conversation.empty_commit_streak += 1
-            extra = ""
-
-            if conversation.empty_commit_streak >= _MAX_EMPTY_COMMIT_REFUSALS:
-                extra = _EMPTY_COMMIT_ESCAPE
 
             return (
                 "write_suite: nothing to commit: your message held no "
                 "```python block. Put the FULL suite source (imports and "
                 "every test_ function) in one ```python block at the END of "
                 "THIS message and call write_suite again. A message that only "
-                f"announces the tests commits nothing.{' ' + extra if extra else ''}"
+                "announces the tests commits nothing."
             )
 
         conversation.empty_commit_streak = 0
@@ -1720,7 +1636,7 @@ class WriteSuiteTool:
         if run:
             return _run_suite(conversation)
 
-        return conversation.submit_guard(
+        return (
             f"write_suite: your suite source now holds "
             f"{len(_test_function_names(source))} test functions. Call "
             "submit_suite to run them."
@@ -1777,7 +1693,7 @@ class UseBackupTool:
         if str(mode).strip().lower() == "overwrite":
             conversation.suite_source = conversation.backup
             total = len(_test_function_names(conversation.suite_source))
-            return conversation.submit_guard(
+            return (
                 f"use_backup: your suite source is now the banked text "
                 f"({len(conversation.backup.splitlines())} lines, {total} test "
                 "functions). Fix its cut-off end with edit then call "
@@ -1787,7 +1703,7 @@ class UseBackupTool:
         conversation.suite_source = _join_suite(conversation.suite_source, conversation.backup)
         total = len(_test_function_names(conversation.suite_source))
 
-        return conversation.submit_guard(
+        return (
             f"use_backup: the banked text is appended to your suite "
             f"({total} test functions). Fix its cut-off end with edit then "
             "call submit_suite to run it."
@@ -1923,9 +1839,8 @@ class ReplaceTestTool:
                 return f"replace_test: no function {name} in your suite to delete."
 
             conversation.suite_source = updated
-            return conversation.submit_guard(
-                f"replace_test: deleted {name}. Call submit_suite to re-measure."
-            )
+
+            return f"replace_test: deleted {name}. Call submit_suite to re-measure."
 
         code = code if isinstance(code, str) else str(code)
 
@@ -1939,7 +1854,8 @@ class ReplaceTestTool:
         if updated is not None:
             conversation.suite_source = updated
             total = len(_test_function_names(conversation.suite_source))
-            return conversation.submit_guard(
+
+            return (
                 f"replace_test: replaced {name}, your suite has {total} test "
                 "functions. Call submit_suite to run them."
             )
@@ -1960,7 +1876,7 @@ class ReplaceTestTool:
         conversation.suite_source = _join_suite(conversation.suite_source, code)
         total = len(_test_function_names(conversation.suite_source))
 
-        return conversation.submit_guard(
+        return (
             f"replace_test: added {name}, your suite has {total} test "
             "functions. Call submit_suite to run them."
         )
@@ -2145,7 +2061,7 @@ class EditTool:
 
         self._conversation.suite_source = source
 
-        return self._conversation.submit_guard(
+        return (
             f"edit: applied {applied} edit{'s' if applied != 1 else ''}."
             " Call submit_suite to run the suite again."
         )

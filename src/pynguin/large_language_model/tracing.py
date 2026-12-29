@@ -55,6 +55,9 @@ class CallPurpose(str, enum.Enum):
     PRODUCER = "producer"
     """Query for uncovered targets by the continuous producer during the search."""
 
+    HARNESS = "harness"
+    """One assistant turn of the harness conversation (a tool call or the answer)."""
+
     REPAIR = "repair"
     """Follow-up asking the LLM to fix its previous response."""
 
@@ -128,6 +131,8 @@ class LLMCallRecord:
     context_chars: int | None = None
     """The size, in characters, of the module context in the prompt; None if the
     prompt includes no module context (e.g. a repair call)."""
+    tool_calls: list[dict[str, Any]] | None = None
+    """The tool calls served for this call's answer; None when the answer called no tool."""
 
     def to_json(self) -> str:
         """Serialises the record as a single JSON line.

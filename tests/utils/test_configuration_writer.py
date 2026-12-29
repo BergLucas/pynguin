@@ -109,6 +109,10 @@ max_llm_interventions = -1
 min_remaining_budget_for_llm = 45
 max_context_chars = 64000
 context_representation = "SOURCE"
+harness_max_turns = 75
+harness_stream_turns = true
+harness_max_output_tokens = 8192
+harness_output_limit_continuations = 2
 max_retries = 8
 request_timeout = 30.0
 max_request_time = 300.0
@@ -392,11 +396,13 @@ def expected_txt(tmp_path):
  'max_plateau_len=25, llm_queries_per_stall=1, max_llm_interventions=-1, '
  'min_remaining_budget_for_llm=45, max_context_chars=64000, '
  "context_representation=<ContextRepresentation.SOURCE: 'SOURCE'>, "
- 'max_retries=8, request_timeout=30.0, max_request_time=300.0, '
- "enable_thinking=False, reasoning_effort='', temperature=0.0, "
- "sampling_seed=False, cache_dir='~/.cache/pynguin/llm', logos_n_templates=3, "
- "logos_placeholder_init=<LogosPlaceholderInit.DEFAULT: 'DEFAULT'>, "
- "logos_seeding_mode=<LogosSeedingMode.INITIAL: 'INITIAL'>, "
+ 'context_tools_max_calls=None, harness_max_turns=75, '
+ 'harness_stream_turns=True, harness_max_output_tokens=8192, '
+ 'harness_output_limit_continuations=2, max_retries=8, request_timeout=30.0, '
+ "max_request_time=300.0, enable_thinking=False, reasoning_effort='', "
+ "temperature=0.0, sampling_seed=False, cache_dir='~/.cache/pynguin/llm', "
+ 'logos_n_templates=3, logos_placeholder_init=<LogosPlaceholderInit.DEFAULT: '
+ "'DEFAULT'>, logos_seeding_mode=<LogosSeedingMode.INITIAL: 'INITIAL'>, "
  'logos_reinsertion_probability=0.0, logos_escalation_enabled=False, '
  'logos_escalation_max_callables=1, max_concurrency=5, llm_mode=<LLMMode.SYNC: '
  "'sync'>, async_producer=False, async_producer_delay=0.0, trace_dir='', "
@@ -565,6 +571,8 @@ False
 False
 --large_language_model.context_representation
 SOURCE
+--large_language_model.context_tools_max_calls
+None
 --large_language_model.coverage_threshold
 1
 --large_language_model.enable_response_caching
@@ -575,6 +583,14 @@ False
 False
 --large_language_model.enrich_object_pool
 False
+--large_language_model.harness_max_output_tokens
+8192
+--large_language_model.harness_max_turns
+75
+--large_language_model.harness_output_limit_continuations
+2
+--large_language_model.harness_stream_turns
+True
 --large_language_model.hybrid_initial_population
 False
 --large_language_model.llm_constant_reuse_probability

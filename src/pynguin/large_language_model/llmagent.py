@@ -9,14 +9,16 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime
 import inspect
+import json
 import logging
 import threading
 import time
 from itertools import starmap
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 with contextlib.suppress(ImportError):
     import openai  # noqa: F401
@@ -47,11 +49,29 @@ from pynguin.large_language_model.prompts.testcasegenerationprompt import (
 from pynguin.large_language_model.prompts.uncoveredtargetsprompt import (
     UncoveredTargetsPrompt,
 )
+from pynguin.large_language_model.tools import (
+    BudgetLeftTool,
+    Conversation,
+    EditTool,
+    GetCoverageOverviewTool,
+    GetFunctionCoverageTool,
+    GetModuleOutlineTool,
+    ListModulesTool,
+    ReadModuleTool,
+    ReadSuiteTool,
+    ReplaceTestTool,
+    RunPythonTool,
+    SubmitSuiteTool,
+    Tool,
+    UseBackupTool,
+    WriteSuiteTool,
+)
 from pynguin.large_language_model.tracing import (
     CallOutcome,
     CallPurpose,
     CallUsage,
     LLMCallRecord,
+    count,
     track_context_chars,
     track_outcome,
     write_record,
@@ -63,9 +83,10 @@ from pynguin.utils.openai_key_resolver import get_model_name, require_api_key  #
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
     from types import ModuleType
 
+    from pynguin.analyses.module import TestCluster
     from pynguin.large_language_model.prompts.prompt import Prompt
     from pynguin.large_language_model.request import RenderedRequest
     from pynguin.large_language_model.targets import TargetDiagnosis
@@ -79,6 +100,513 @@ _logger = logging.getLogger(__name__)
 # Several LLMAgent instances exist in one run (search, seeding, assertion generation, ...)
 # and may report concurrently, so their contributions to the shared totals are serialised.
 _STATS_LOCK = threading.Lock()
+
+_MAX_REPEAT_REFUSALS = 3
+_MAX_IDENTICAL_RESULTS = 5
+_MAX_IDENTICAL_SUITE_LOOPS = 10
+_UNRUN_EDIT_NUDGE = 3
+_MAX_GUARD_REFUSALS = 2
+_MAX_EMPTY_SESSION_REFUSALS = 5
+_MAX_EMPTY_COMMIT_REFUSALS = 2
+_WRITE_FIRST_AFTER_CALLS = 4
+_MAX_STUCK_RESTARTS = 1
+_MAX_FAILED_NAMED = 5
+
+_CONTEXT_TOOL_NAMES = frozenset({
+    "list_modules",
+    "get_module_outline",
+    "read_module",
+    "get_coverage_overview",
+    "get_function_coverage",
+    "run_python",
+})
+
+_SUITE_TOOLS = frozenset({"write_suite", "submit_suite", "replace_test", "edit", "use_backup"})
+
+_EMPTY_COMMIT_ESCAPE = (
+    "You have now tried this twice without writing the block. Do it "
+    "differently: add the tests one function at a time with "
+    "replace_test(name=..., code=...), which takes the function source as an "
+    "argument, no code block needed, then call submit_suite."
+)
+
+_FRESH_CONTEXT_NOTICE = (
+    "Your previous session on this module ended in a loop of repeated tool "
+    "calls, so this is a fresh conversation. Everything from it is still "
+    "there: your suite (see read_suite), the tests kept so far, and your "
+    "remaining budget (budget_left). Do NOT re-read the module from the "
+    "start: read_suite and get_coverage_overview tell you where you stand. "
+    "A call repeating one already answered here gets that same answer again, "
+    "and a session that keeps repeating calls gets ended, so vary what you "
+    "do: fix a failing test with replace_test, probe something you have not "
+    "probed, or submit the suite as it stands."
+)
+
+_OUTPUT_LIMIT_NOTICE = (
+    "Your last response hit the output token limit and was cut off. Continue "
+    "from where it stopped: do not apologize, recap, or repeat what you "
+    "already wrote. If you were writing tests, one test per call from now "
+    "on (replace_test); if you were calling a tool, re-send that call in "
+    "full but smaller."
+)
+
+_BACKUP_SAVED_NOTICE = (
+    " What you had written is kept: call use_backup to take it, or ignore it and continue writing."
+)
+
+_PLAIN_BLOCK_NOTICE = (
+    "Your answer held a ```python block but no tool call, so nothing was "
+    "written or run. What you wrote is kept in the backup: call use_backup "
+    "to take it into your suite, or send the block again in the same message "
+    "as a write_suite call, then run it with submit_suite."
+)
+
+
+def _build_tools(
+    module_name: str,
+    analysed_modules: dict[str, ModuleType],
+    conversation: Conversation,
+) -> dict[str, Tool]:
+    """Builds the tools of one harness conversation.
+
+    Args:
+        module_name: The name of the module under test.
+        analysed_modules: The modules the test cluster analysed, by name.
+        conversation: The conversation state the suite tools share.
+
+    Returns:
+        The tools by name, in the order they are offered to the model.
+    """
+    module = analysed_modules.get(module_name)
+    tools: list[Tool] = []
+
+    if module is not None:
+        tools += [
+            ListModulesTool(module_name, analysed_modules),
+            GetModuleOutlineTool(module_name, analysed_modules),
+            ReadModuleTool(module_name, analysed_modules),
+            GetCoverageOverviewTool(module_name, module, conversation),
+            GetFunctionCoverageTool(module_name, module, conversation),
+        ]
+
+    tools += [
+        SubmitSuiteTool(conversation),
+        WriteSuiteTool(conversation),
+        UseBackupTool(conversation),
+        ReadSuiteTool(conversation),
+        ReplaceTestTool(conversation),
+        EditTool(conversation),
+        RunPythonTool(),
+        BudgetLeftTool(conversation),
+    ]
+
+    return {tool.schema["function"]["name"]: tool for tool in tools}
+
+
+class _HarnessSession:
+    """One harness session: its state, the tools answering on it, and the policy over them."""
+
+    def __init__(
+        self,
+        request: RenderedRequest,
+        prompt: Prompt,
+        conversation: Conversation,
+        tools: dict[str, Tool],
+        *,
+        stream_turns: bool,
+    ) -> None:
+        """Opens one harness session on top of a fresh conversation.
+
+        Args:
+            request: The rendered first request of the conversation.
+            prompt: The prompt the conversation starts from, for the trace.
+            conversation: The shared state the tools and the guards work on.
+            tools: The session's tools, by name.
+            stream_turns: Whether the turns stream their answer.
+        """
+        self.request = request
+        self.prompt = prompt
+        self.conversation = conversation
+        self.tools = tools
+        self.schemas = [tool.schema for tool in tools.values()]
+        self.messages: list[dict[str, Any]] = [dict(message) for message in request.messages]
+        self.stream_turns = stream_turns
+        self.content: str | None = None
+        self.sent_upto = 0
+        self.cut_offs = 0
+        self.continuation_of: str | None = None
+        self.restarts = 0
+        self._reset_guards()
+
+    def _reset_guards(self) -> None:
+        """Clears the per-conversation guard state."""
+        self.guard_refusals = 0
+        self.withdraw_notice = ""
+        self.repeat_refusals = 0
+        self.seen_context_calls: set[str] = set()
+        self.reservable: set[str] = set()
+        self.last_result: str | None = None
+        self.identical_results = 0
+        self.last_call: str | None = None
+        self.identical_calls = 0
+        self.loop_on_suite = False
+
+    def restart(self) -> bool:
+        """Throws the conversation history away and starts over from the opening prompt.
+
+        Returns:
+            True when the restart bound is reached and the session ends
+            instead, False when the fresh conversation goes out.
+        """
+        self.restarts += 1
+
+        if self.restarts > _MAX_STUCK_RESTARTS:
+            _logger.warning(
+                "The harness conversation is stuck again after a fresh context; ending it."
+            )
+            return True
+
+        _logger.warning(
+            "The harness conversation is stuck on identical tool calls; "
+            "restarting it from a fresh context."
+        )
+        self.messages = [dict(message) for message in self.request.messages]
+        self.messages.append({"role": "user", "content": _FRESH_CONTEXT_NOTICE})
+        self.sent_upto = 0
+        seen = self.seen_context_calls
+        self._reset_guards()
+        self.seen_context_calls = seen
+        self.reservable = set(seen)
+
+        return False
+
+    def _withdraw(self, notice: str) -> str:
+        """Takes the context tools out of the conversation and returns the notice.
+
+        Args:
+            notice: The message a withdrawn call answers with.
+
+        Returns:
+            The notice.
+        """
+        self.withdraw_notice = notice
+
+        return notice
+
+    def offered(self) -> list[dict]:
+        """The tool schemas to offer this turn (withdrawn tools filtered out).
+
+        Returns:
+            The schemas of the tools still offered.
+        """
+        if not self.withdraw_notice:
+            return self.schemas
+
+        return [s for s in self.schemas if s["function"]["name"] not in _CONTEXT_TOOL_NAMES]
+
+    def _refuse_repeat(self, name: str) -> str:
+        """Answers a context call that repeats an already-served one.
+
+        Args:
+            name: The repeated tool's name.
+
+        Returns:
+            The refusal, or the withdrawal, message.
+        """
+        self.repeat_refusals += 1
+
+        if self.repeat_refusals < _MAX_REPEAT_REFUSALS:
+            return (
+                f"{name}: you already called this with these arguments and the "
+                "answer is in this conversation; nothing changed since. Write "
+                "and submit tests instead of re-reading."
+            )
+
+        return self._withdraw(
+            "You repeated refused reads: the context tools are gone from this "
+            "session. Write tests from what is already in this conversation and "
+            "submit them, or answer without a tool call to stop."
+        )
+
+    def _refusal_for(self, name: str, key: str) -> str:
+        """The refusal a call meets before it is served, or "" when served.
+
+        Args:
+            name: The tool being called.
+            key: The call's (name, arguments) identity.
+
+        Returns:
+            The refusal message, or "" when the call may be served.
+        """
+        if name not in _CONTEXT_TOOL_NAMES:
+            return ""
+
+        if self.withdraw_notice:
+            return self.withdraw_notice
+
+        seen = len(self.seen_context_calls)
+
+        if seen >= _WRITE_FIRST_AFTER_CALLS and not self.conversation.suite_source.strip():
+            return (
+                f"You spent {seen} reads and probes and your suite"
+                " still has no test. Write one now: end your next message with"
+                " a ```python block holding the suite and call write_suite (or add"
+                " one test with replace_test(name, code)) from what you have"
+                " already seen, then submit it with submit_suite. Tests bank their"
+                " coverage the moment they run, so an early imperfect test is worth"
+                " more than another read; after submitting, reads and probes are"
+                " yours again (and a failing test is exactly what a probe is for)."
+            )
+
+        if key not in self.seen_context_calls:
+            return ""
+
+        if key in self.reservable:
+            # The call's answer left the conversation with the history a
+            # restart replaced: the model lacks it again, so it gets served
+            # one last time.
+            self.reservable.discard(key)
+            return ""
+
+        return self._refuse_repeat(name)
+
+    def _note_context_call(self, key: str, budget: int | None) -> None:
+        """Remembers a served context call and applies the call budget.
+
+        Args:
+            key: The call's (name, arguments) identity.
+            budget: The context-call budget, or None when unlimited.
+        """
+        self.seen_context_calls.add(key)
+        seen = len(self.seen_context_calls)
+
+        if budget is not None and seen >= budget:
+            self._withdraw(
+                f"Context-tool budget of {seen} calls exhausted: work on "
+                "from what you already read, or run and submit tests."
+            )
+
+    def _annotate(
+        self,
+        name: str,
+        result: str,
+        source_before: str,
+        runs_before: int,
+    ) -> str:
+        """Pushes the model forward after one served call.
+
+        Args:
+            name: The tool that answered.
+            result: The tool's result message.
+            source_before: The suite source before the call, to tell the calls
+                that changed the suite from the ones that refused.
+            runs_before: The run count before the call, to spare the calls
+                that just ran the suite.
+
+        Returns:
+            The result, with the push appended where a streak asks for one.
+        """
+        conversation = self.conversation
+        suite_changed = (
+            name in _SUITE_TOOLS
+            and conversation.suite_source != source_before
+            and conversation.pytest_runs == runs_before
+        )
+
+        if name == "write_suite" and conversation.empty_commit_streak >= _MAX_EMPTY_COMMIT_REFUSALS:
+            return f"{result} {_EMPTY_COMMIT_ESCAPE}"
+
+        if not suite_changed:
+            return result
+
+        conversation.unrun_edits += 1
+
+        if conversation.unrun_edits < _UNRUN_EDIT_NUDGE:
+            return result
+
+        return (
+            f"{result}\nNext concrete step: call submit_suite now to run "
+            f"these {conversation.unrun_edits} unrun edits. Their failures and "
+            "coverage are what your next edits should be based on."
+        )
+
+    def finish_guard(self) -> str | None:
+        """Judges the model's attempt to end the conversation with a plain answer.
+
+        Returns:
+            None to end the conversation, or the message the model gets back.
+        """
+        conversation = self.conversation
+        deadline = conversation.deadline
+        out_of_time = deadline is not None and deadline - time.monotonic() <= 0
+        empty = conversation.pytest_runs == 0
+        refusal_limit = _MAX_EMPTY_SESSION_REFUSALS if empty else _MAX_GUARD_REFUSALS
+        self.guard_refusals += 1
+
+        if out_of_time or self.guard_refusals > refusal_limit:
+            conversation.ended = True
+            return None
+
+        if empty:
+            if conversation.backup.strip():
+                return (
+                    "You have not submitted any test yet, so nothing was ever "
+                    "run or measured, while you have a banked half-suite from "
+                    "a cut-off answer: call use_backup to take it into your "
+                    "suite, fix its cut-off end with replace_test and run it "
+                    "with submit_suite now."
+                )
+
+            return (
+                "You have not submitted any test yet, so nothing was ever run "
+                "or measured: that answer ends a run with no evidence it could "
+                "have gone further. Write one test with replace_test(name, "
+                "code) and run it with submit_suite now."
+            )
+
+        run = conversation.last_run
+        outcomes: dict[str, str] = run.get("outcomes") or {}
+        failed = [name for name, status in outcomes.items() if status in {"FAILED", "ERROR"}]
+
+        if failed:
+            return (
+                f"{len(failed)} of your tests failed in the last pytest run "
+                f"({', '.join(failed[:_MAX_FAILED_NAMED])}). Fix them with "
+                "replace_test(name, "
+                "code) and submit_suite again. If a test asserts behaviour the "
+                "module truly does not have, delete it. When everything runs "
+                "and you cannot raise the coverage further, answer without a "
+                "tool call once more to end the session."
+            )
+
+        return (
+            f"The last pytest run covered {run.get('percent', 0):.0f}% of the "
+            "module. If you are confident nothing more can be covered, answer "
+            "without a tool call once more to end the session. Otherwise check "
+            "get_coverage_overview for the callables still uncovered and write "
+            "tests for them."
+        )
+
+    @staticmethod
+    def _call_shape(name: str, handler: Callable[..., str]) -> str:
+        """The exact call shape of a tool, for the argument-error answer.
+
+        Args:
+            name: The tool name.
+            handler: The tool the call failed on.
+
+        Returns:
+            A Python stub line naming the tool, its parameters with their
+            annotations and defaults, and a str return type.
+        """
+        try:
+            signature = inspect.signature(handler, eval_str=True)
+        except Exception:  # noqa: BLE001
+            signature = inspect.signature(handler)
+
+        parts: list[str] = []
+
+        for parameter in signature.parameters.values():
+            piece = parameter.name
+            if parameter.annotation is not inspect.Parameter.empty:
+                piece += f": {inspect.formatannotation(parameter.annotation)}"
+            if parameter.default is not inspect.Parameter.empty:
+                piece += f" = {parameter.default!r}"
+
+            parts.append(piece)
+
+        return f"def {name}({', '.join(parts)}) -> str: ..."
+
+    def _call_tool(self, name: str, arguments: Any) -> str:
+        """Executes one tool call and returns its result for the model.
+
+        Args:
+            name: The tool name.
+            arguments: The JSON-decoded arguments from the model.
+
+        Returns:
+            The tool result, or the error description for the model.
+        """
+        tool = self.tools.get(name)
+
+        if tool is None:
+            return f"Unknown tool {name!r}; use one of {sorted(self.tools)}."
+
+        if not isinstance(arguments, dict):
+            return "error: tool arguments must be a JSON object"
+
+        try:
+            return tool(**arguments)
+        except TypeError as error:
+            return f"error: {error}. Correct call shape: {self._call_shape(name, tool)}"
+        except Exception as error:
+            _logger.exception("Tool %s failed", name)
+            return f"error: {error}"
+
+    @property
+    def stuck(self) -> bool:
+        """Whether the model loops on the same tool calls.
+
+        Returns:
+            True once a streak of identical results, or of the same call
+            re-sent, passes its bound.  A streak on the suite tools gets the
+            looser bound of _MAX_IDENTICAL_SUITE_LOOPS.
+        """
+        bound = _MAX_IDENTICAL_SUITE_LOOPS if self.loop_on_suite else _MAX_IDENTICAL_RESULTS
+
+        return max(self.identical_results, self.identical_calls) >= bound
+
+    def serve_call(self, name: str, arguments: str) -> str:
+        """Serves one tool call: guards it, answers it, and counts the streaks.
+
+        Args:
+            name: The tool's name.
+            arguments: The raw JSON arguments.
+
+        Returns:
+            The result message the model gets back.
+        """
+        key = f"{name}|{arguments or ''}"
+
+        if refusal := self._refusal_for(name, key):
+            result = refusal
+        else:
+            self.repeat_refusals = 0
+
+            try:
+                parsed = json.loads(arguments or "{}")
+            except json.JSONDecodeError:
+                parsed = None
+
+            source_before = self.conversation.suite_source
+            runs_before = self.conversation.pytest_runs
+            result = self._call_tool(name, parsed)
+            result = self._annotate(name, result, source_before, runs_before)
+
+            if name in _CONTEXT_TOOL_NAMES:
+                max_calls = config.configuration.large_language_model.context_tools_max_calls
+                budget = max_calls if max_calls is not None and max_calls > 0 else None
+                self._note_context_call(key, budget)
+                count(RuntimeVariable.LLMContextToolCalls)
+
+            if self.conversation.pytest_runs != runs_before:
+                self.seen_context_calls.clear()
+
+        if result == self.last_result:
+            self.identical_results += 1
+        else:
+            self.last_result = result
+            self.identical_results = 1
+
+        if key == self.last_call:
+            self.identical_calls += 1
+        else:
+            self.last_call = key
+            self.identical_calls = 1
+
+        self.loop_on_suite = name in _SUITE_TOOLS
+
+        return result
 
 
 def save_prompt_info_to_file(prompt_message: str, full_response: str):
@@ -594,6 +1122,332 @@ class LLMAgent:  # noqa: PLR0904
             deadline: The wall-clock deadline, or *None* for no deadline.
         """
         self._search_deadline = deadline
+
+    def _send_turn(
+        self,
+        turn_request: RenderedRequest,
+        messages: list[dict[str, Any]],
+        usage: CallUsage,
+        *,
+        stream: bool = False,
+    ) -> Any | None:
+        """Sends one assistant turn of the tool-calling conversation.
+
+        Args:
+            turn_request: The request for this turn (with the tools attached).
+            messages: The conversation so far.
+            usage: The per-call usage the client fills in.
+            stream: Whether to stream the turn.
+
+        Returns:
+            The assistant message, or None if the call failed.
+        """
+        self._llm_calls_counter += 1
+        self._llm_logical_queries += 1
+        start_time = time.time_ns()
+
+        try:
+            message = self._client.send_message(
+                turn_request,
+                usage=usage,
+                deadline=self._search_deadline,
+                messages=messages,
+                stream=stream,
+            )
+        except Exception as e:  # noqa: BLE001
+            _note_error(usage, e)
+            _logger.error(
+                "An error occurred in the harness conversation. Model: %s, Error: %s",
+                self._model_name,
+                e,
+            )
+            message = None
+
+        self._llm_calls_timer += time.time_ns() - start_time
+
+        return message
+
+    def _finish_turn(
+        self,
+        record: LLMCallRecord,
+        response: str | None,
+        usage: CallUsage,
+        started: float,
+    ) -> None:
+        """Counts and writes the trace record of one finished turn.
+
+        Args:
+            record: The record of the turn.
+            response: The turn's text response, or None if it failed.
+            usage: The per-turn usage the client filled in.
+            started: The ``time.perf_counter()`` value when the turn started.
+        """
+        self._sync_usage()
+        self._log_and_track_llm_stats()
+        _finish_record(record, response, usage, started)
+        write_record(record)
+
+    @staticmethod
+    def serialize_tool_calls(message: object) -> list[dict]:
+        """Converts the tool calls of an assistant message into chat-format dicts.
+
+        Args:
+            message: The assistant message.
+
+        Returns:
+            A list of chat-format dicts.
+        """
+        calls = getattr(message, "tool_calls", None) or []
+
+        return [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.function.name,
+                    "arguments": call.function.arguments,
+                },
+            }
+            for call in calls
+        ]
+
+    def _answer_tool_turn(
+        self,
+        session: _HarnessSession,
+        record: LLMCallRecord,
+        text: str,
+        calls: list[dict],
+    ) -> bool:
+        """Serves one tool turn's calls, and restarts a conversation stuck on them.
+
+        Args:
+            session: The session the turn ran in.
+            record: The turn's trace record, for the tool-call log.
+            text: The answer text carrying the calls.
+            calls: The serialised tool calls.
+
+        Returns:
+            True when the conversation is over, False when the next turn goes out.
+        """
+        session.messages.append({"role": "assistant", "content": text, "tool_calls": calls})
+
+        log: list[dict] = []
+
+        for call in calls:
+            name = call["function"]["name"]
+            arguments = call["function"]["arguments"]
+            result = session.serve_call(name, arguments)
+            session.messages.append({
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": result,
+            })
+            log.append({
+                "name": name,
+                "arguments": arguments[:500],
+                "result_chars": len(result),
+                # The result text itself is not repeated here: it is in the
+                # next turn's record, as the prompt message the model got.
+            })
+
+        record.tool_calls = log
+
+        if not session.stuck:
+            return False
+
+        return session.restart()
+
+    def _continue_cut_off_turn(
+        self,
+        session: _HarnessSession,
+        record: LLMCallRecord,
+        text: str,
+    ) -> bool:
+        """Handles a turn that ended mid answer (at the output cap, or on a stream that died).
+
+        Args:
+            session: The session the turn ran in.
+            record: The turn's trace record, for the continuation's parent id.
+            text: The partial answer text.
+
+        Returns:
+            True when the conversation is over, False when the next turn goes out.
+        """
+        limit = config.configuration.large_language_model.harness_output_limit_continuations
+        session.cut_offs += 1
+        saved = session.conversation.bank_backup(text)
+        session.messages.append({"role": "assistant", "content": text})
+
+        if session.cut_offs <= limit:
+            session.continuation_of = record.call_id
+            notice = _OUTPUT_LIMIT_NOTICE + (_BACKUP_SAVED_NOTICE if saved else "")
+            session.messages.append({"role": "user", "content": notice})
+            return False
+
+        _logger.warning(
+            "The harness answer stayed truncated after %d output-limit "
+            "continuations; treating it as the model's answer.",
+            limit,
+        )
+        session.cut_offs = 0
+        session.continuation_of = None
+        verdict = session.finish_guard()
+
+        if verdict is None:
+            return True
+
+        session.messages.append({"role": "user", "content": verdict})
+
+        return False
+
+    def _answer_plain_turn(self, session: _HarnessSession, text: str) -> bool:
+        """Handles a plain answer with no tool call.
+
+        Args:
+            session: The session the turn ran in.
+            text: The answer text.
+
+        Returns:
+            True when the conversation is over, False when the next turn goes out.
+        """
+        session.messages.append({"role": "assistant", "content": text})
+
+        if session.conversation.bank_backup(text):
+            session.messages.append({"role": "user", "content": _PLAIN_BLOCK_NOTICE})
+            return False
+
+        verdict = session.finish_guard()
+
+        if verdict is None:
+            return True
+
+        session.messages.append({"role": "user", "content": verdict})
+
+        return False
+
+    def _run_harness_turn(self, session: _HarnessSession) -> bool:
+        """Runs one assistant turn: sends it and acts on its answer.
+
+        Args:
+            session: The session to run the turn in.
+
+        Returns:
+            True when the conversation is over, False when the next turn goes out.
+        """
+        llm_config = config.configuration.large_language_model
+        max_tokens = (
+            llm_config.harness_max_output_tokens or None
+            if session.stream_turns
+            else session.request.max_tokens
+        )
+        turn_request = dataclasses.replace(
+            session.request,
+            tools=session.offered() or None,
+            max_tokens=max_tokens,
+        )
+        record = _new_record(
+            turn_request,
+            session.prompt,
+            purpose=CallPurpose.HARNESS.value,
+            parent_call_id=session.continuation_of,
+        )
+
+        if session.sent_upto:
+            # Recording the whole conversation in every record would repeat
+            # the history (and the opening prompt) once per turn: record
+            # only what arrived since the model's previous answer.
+            record.prompt = session.messages[session.sent_upto + 1 :]
+
+        usage = CallUsage()
+        started = time.perf_counter()
+        session.sent_upto = len(session.messages)
+        message = self._send_turn(
+            turn_request,
+            session.messages,
+            usage,
+            stream=session.stream_turns,
+        )
+
+        if message is None:
+            self._finish_turn(record, None, usage, started)
+            return True
+
+        calls = self.serialize_tool_calls(message)
+        text = message.content or ""
+        session.content = text or session.content
+        record.response = text
+        session.conversation.last_answer = text
+
+        self._sync_usage()
+        seconds = self._llm_calls_timer / 1e9
+        tokens = self._llm_output_tokens
+
+        if tokens > 0 and seconds > 0:
+            session.conversation.speed = tokens / seconds
+
+        if session.stream_turns and (
+            usage.finish_reason == "length" or (usage.error is not None and text)
+        ):
+            done = self._continue_cut_off_turn(session, record, text)
+        else:
+            session.cut_offs = 0
+            session.continuation_of = None
+
+            if calls:
+                done = self._answer_tool_turn(session, record, text, calls)
+            else:
+                done = self._answer_plain_turn(session, text)
+
+        self._finish_turn(record, record.response, usage, started)
+
+        return done
+
+    def generate_tests_with_tools(
+        self,
+        request: RenderedRequest,
+        prompt: Prompt,
+        test_cluster: TestCluster,
+        *,
+        max_turns: int,
+    ) -> tuple[str | None, Conversation]:
+        """Generates tests by driving one persistent tool-calling conversation.
+
+        Args:
+            request: The rendered first request (its model and sampling settings
+                are reused for every turn).
+            prompt: The prompt the conversation started from, for the trace.
+            test_cluster: The analysed cluster, whose analysed_modules the
+                context tools read.
+            max_turns: The maximum number of assistant turns.
+
+        Returns:
+            The last text content of the conversation (None if no turn returned any),
+            and the session's conversation state.
+        """
+        conversation = Conversation(self._search_deadline)
+        tools = _build_tools(
+            config.configuration.module_name,
+            test_cluster.analysed_modules,
+            conversation,
+        )
+        session = _HarnessSession(
+            request,
+            prompt,
+            conversation,
+            tools,
+            stream_turns=bool(config.configuration.large_language_model.harness_stream_turns),
+        )
+
+        for _ in range(max(2, max_turns)):
+            if self._run_harness_turn(session):
+                return session.content, session.conversation
+
+        _logger.warning(
+            "The harness conversation reached its %d-turn bound.",
+            max_turns,
+        )
+
+        return session.content, session.conversation
 
     def _sync_usage(self) -> None:
         """Copies the client's cumulative usage into the agent's counters."""

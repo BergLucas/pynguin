@@ -1,0 +1,852 @@
+# ruff: noqa: E501
+# This file is part of Pynguin.
+#
+# SPDX-FileCopyrightText: 2019–2026 Pynguin Contributors
+#
+# SPDX-License-Identifier: MIT
+#
+
+from __future__ import annotations
+
+import importlib
+import json
+import time
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+import pynguin.configuration as config
+import pynguin.large_language_model.tools as tools_module
+from pynguin.large_language_model import llmagent
+from pynguin.large_language_model.llmagent import LLMAgent
+from pynguin.large_language_model.prompts.harnessprompt import HarnessPrompt
+from pynguin.large_language_model.request import RenderedRequest
+from pynguin.utils.statistics import stats as stat
+from pynguin.utils.statistics.runtimevariable import RuntimeVariable
+
+if TYPE_CHECKING:
+    from pynguin.large_language_model.tracing import CallUsage
+
+SUT = "tests.fixtures.llm_tools.sample"
+
+SUITE = "def test_add_zero():\n    assert 0 == 0\n"
+
+SUITE_BLOCK = f"```python\n{SUITE}```"
+
+CONTEXT_SCHEMAS = [
+    "list_modules",
+    "get_module_outline",
+    "read_module",
+    "get_coverage_overview",
+    "get_function_coverage",
+]
+
+SUITE_SCHEMAS = [
+    "submit_suite",
+    "write_suite",
+    "use_backup",
+    "read_suite",
+    "replace_test",
+    "edit",
+    "run_python",
+    "budget_left",
+]
+
+ALL_SCHEMAS = CONTEXT_SCHEMAS + SUITE_SCHEMAS
+
+SUITE_RUN_REPORT = """pytest ran your suite: 1 test functions, 1 passed, 0 failed (exit 0). Module coverage 42%.
+Per test:
+PASSED test_add_zero"""
+
+WRITE_STORED = (
+    "write_suite: your suite source now holds 1 test functions. Call submit_suite to run them."
+)
+
+NEVER_SUBMITTED = (
+    "You have not submitted any test yet, so nothing was ever run or measured: that "
+    "answer ends a run with no evidence it could have gone further. Write one test "
+    "with replace_test(name, code) and run it with submit_suite now."
+)
+
+BANKED = (
+    "You have not submitted any test yet, so nothing was ever run or measured, "
+    "while you have a banked half-suite from a cut-off answer: call use_backup "
+    "to take it into your suite, fix its cut-off end with replace_test and run "
+    "it with submit_suite now."
+)
+
+FAILED_1 = (
+    "1 of your tests failed in the last pytest run (test_a). Fix them with "
+    "replace_test(name, code) and submit_suite again. If a test asserts "
+    "behaviour the module truly does not have, delete it. When everything "
+    "runs and you cannot raise the coverage further, answer without a tool "
+    "call once more to end the session."
+)
+
+COVERED_62 = (
+    "The last pytest run covered 62% of the module. If you are confident "
+    "nothing more can be covered, answer without a tool call once more to "
+    "end the session. Otherwise check get_coverage_overview for the callables "
+    "still uncovered and write tests for them."
+)
+
+NO_BLOCK = (
+    "write_suite: nothing to commit: your message held no ```python block. Put "
+    "the FULL suite source (imports and every test_ function) in one ```python "
+    "block at the END of THIS message and call write_suite again. A message "
+    "that only announces the tests commits nothing."
+)
+
+ESCAPE = (
+    " You have now tried this twice without writing the block. Do it "
+    "differently: add the tests one function at a time with "
+    "replace_test(name=..., code=...), which takes the function source as an "
+    "argument, no code block needed, then call submit_suite."
+)
+
+NUDGE = (
+    "\nNext concrete step: call submit_suite now to run these 3 unrun edits. Their "
+    "failures and coverage are what your next edits should be based on."
+)
+
+COVERED_42 = (
+    "The last pytest run covered 42% of the module. If you are confident nothing "
+    "more can be covered, answer without a tool call once more to end the session. "
+    "Otherwise check get_coverage_overview for the callables still uncovered and "
+    "write tests for them."
+)
+
+REPEAT_REFUSAL = (
+    "list_modules: you already called this with these arguments and the answer "
+    "is in this conversation; nothing changed since. Write and submit tests "
+    "instead of re-reading."
+)
+
+WITHDRAWN = (
+    "You repeated refused reads: the context tools are gone from this session. "
+    "Write tests from what is already in this conversation and submit them, or "
+    "answer without a tool call to stop."
+)
+
+WRITE_FIRST = (
+    "You spent 4 reads and probes and your suite still has no test. Write one "
+    "now: end your next message with a ```python block holding the suite and "
+    "call write_suite (or add one test with replace_test(name, code)) from what "
+    "you have already seen, then submit it with submit_suite. Tests bank their "
+    "coverage the moment they run, so an early imperfect test is worth more than "
+    "another read; after submitting, reads and probes are yours again (and a "
+    "failing test is exactly what a probe is for)."
+)
+
+BUDGET_EXHAUSTED = (
+    "Context-tool budget of 1 calls exhausted: work on from what you already "
+    "read, or run and submit tests."
+)
+
+PLAIN_BLOCK = (
+    "Your answer held a ```python block but no tool call, so nothing was written"
+    " or run. What you wrote is kept in the backup: call use_backup to take it"
+    " into your suite, or send the block again in the same message as a"
+    " write_suite call, then run it with submit_suite."
+)
+
+NO_TESTS = (
+    "No test has run yet, so there is no coverage to report. "
+    "Get the module outline and write your tests from it."
+)
+
+OUTPUT_LIMIT = (
+    "Your last response hit the output token limit and was cut off. Continue from "
+    "where it stopped: do not apologize, recap, or repeat what you already wrote. "
+    "If you were writing tests, one test per call from now on (replace_test); if "
+    "you were calling a tool, re-send that call in full but smaller."
+)
+
+BACKUP_KEPT = (
+    " What you had written is kept: call use_backup to take it, or ignore it and continue writing."
+)
+
+
+def _assistant(content=None, tool_calls=None):
+    calls = [
+        SimpleNamespace(
+            id=f"call_{i}",
+            function=SimpleNamespace(name=name, arguments=json.dumps(args)),
+        )
+        for i, (name, args) in enumerate(tool_calls or [])
+    ]
+
+    return SimpleNamespace(content=content, tool_calls=calls)
+
+
+def _message(content=None, finish_reason=None):
+    message = _assistant(content=content)
+    message.finish_reason = finish_reason
+
+    return message
+
+
+def _request():
+    return RenderedRequest(
+        messages=[
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "write tests"},
+        ],
+        model="fake-model",
+        temperature=0.0,
+    )
+
+
+def _value(variable: RuntimeVariable):
+    output_variable = stat.statistics_tracker.output_variables.get(variable.name)
+
+    return None if output_variable is None else output_variable.value
+
+
+def _deadline_past(agent):
+    """Runs the session as one whose wall-clock budget is already over."""
+    agent._search_deadline = time.monotonic() - 1
+
+
+@pytest.fixture
+def sample():
+    return importlib.import_module(SUT)
+
+
+@pytest.fixture
+def conversation():
+    """A conversation state with no configured time limit."""
+    return tools_module.Conversation()
+
+
+@pytest.fixture
+def prompt():
+    harness = HarnessPrompt(module_name="m", module_path="m.py", search_instructions="")
+
+    assert harness.render_request().max_tokens is None
+
+    return harness
+
+
+class _MockAgent(LLMAgent):
+    """An agent whose scripted messages stand in for the LLM's answers."""
+
+    def __init__(self) -> None:
+        self._model_name = "fake-model"
+        self._llm_calls_counter = 0
+        self._llm_calls_timer = 0
+        self._llm_calls_with_no_python_code = 0
+        self._llm_input_tokens = 0
+        self._llm_output_tokens = 0
+        self._reported_stats: dict = {}
+        self._llm_logical_queries = 0
+        self._llm_endpoint_requests = 0
+        self._llm_cache_hits = 0
+        self._search_deadline: float | None = None
+        self.script: list = []
+        self.turns: list = []
+        self.requests: list = []
+        self.stream_error = False
+
+    def _send_turn(
+        self,
+        turn_request: RenderedRequest,
+        messages: list[dict[str, Any]],
+        usage: CallUsage,
+        *,
+        stream: bool = False,
+    ) -> Any | None:
+        self.turns.append(list(messages))
+        self.requests.append(turn_request)
+        message = self.script.pop(0)
+        usage.finish_reason = getattr(message, "finish_reason", None)
+
+        if self.stream_error and len(self.turns) == 1:
+            usage.error = "APITimeoutError('stream died')"
+            self.stream_error = False
+
+        return message
+
+    def _sync_usage(self) -> None:
+        """The scripted turns report no usage."""
+
+
+@pytest.fixture
+def agent(monkeypatch):
+    """An agent serving the scripted turns."""
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", False)
+
+    return _MockAgent()
+
+
+@pytest.fixture
+def fake_pytest(monkeypatch):
+    """Stands in for the pytest subprocess, answering with a passing run."""
+    calls: list[str] = []
+
+    def fake(conversation, *_):
+        calls.append(conversation.suite_source)
+
+        return {
+            "exit": 0,
+            "percent": 42.0,
+            "outcomes": {"test_add_zero": "PASSED"},
+            "output": "",
+        }
+
+    monkeypatch.setattr(tools_module, "_exec_pytest", fake)
+
+    return calls
+
+
+@pytest.fixture
+def run(agent, prompt, sample, tmp_path, monkeypatch):
+    """Runs the scripted conversation over the sample's real tools."""
+
+    def go(*, max_turns=40):
+        monkeypatch.setattr(config.configuration, "module_name", SUT)
+        monkeypatch.setattr(config.configuration.test_case_output, "output_path", str(tmp_path))
+        cluster = SimpleNamespace(analysed_modules={SUT: sample})
+
+        return agent.generate_tests_with_tools(_request(), prompt, cluster, max_turns=max_turns)
+
+    return go
+
+
+def _run_streamed(agent, run, *, stream_error=False):
+    """Runs the scripted turns through the streaming paths of the loop."""
+    agent.stream_error = stream_error
+    agent._search_deadline = time.monotonic() - 1
+
+    return run()
+
+
+def test_conversation_serves_the_tools_and_keeps_history(agent, run, fake_pytest):
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": 14, "limit": 2})]),
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        _assistant(tool_calls=[("submit_suite", {})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert fake_pytest == [SUITE]
+    assert conversation.suite_source == SUITE
+    assert [message["role"] for message in agent.turns[-1]] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
+    ]
+    expected = f"""# {SUT}, lines 14-15 of 29
+  14 | def add(a, b):
+  15 |     \"\"\"Add two numbers."""
+
+    assert agent.turns[1][-1]["content"] == expected
+    assert agent.turns[2][-1]["content"] == WRITE_STORED
+    assert agent.turns[3][-1]["content"] == SUITE_RUN_REPORT
+
+
+def test_plain_answer_with_a_block_is_banked_and_sent_back(agent, run, fake_pytest):
+    agent.script[:] = [
+        _assistant(content=f"Here you go:\n{SUITE_BLOCK}"),
+        _assistant(tool_calls=[("use_backup", {"mode": "overwrite"})]),
+        _assistant(tool_calls=[("submit_suite", {})]),
+        _assistant(content="done"),
+        _assistant(content="done"),
+        _assistant(content="done"),
+    ]
+    _, conversation = run()
+
+    assert conversation.ended
+    assert conversation.backup == SUITE
+    assert agent.turns[1][-2] == {"role": "assistant", "content": f"Here you go:\n{SUITE_BLOCK}"}
+    assert agent.turns[1][-1] == {"role": "user", "content": PLAIN_BLOCK}
+    assert fake_pytest == [SUITE]
+    assert agent.turns[3][-1]["content"] == SUITE_RUN_REPORT
+
+
+def test_plain_answer_without_a_block_meets_the_finish_guard(agent, run):
+    refusals = llmagent._MAX_EMPTY_SESSION_REFUSALS
+    agent.script[:] = [_assistant(content="I will write the tests now.")] * (refusals + 1)
+    content, conversation = run()
+
+    assert conversation.ended
+    assert conversation.pytest_runs == 0
+    assert content == "I will write the tests now."
+    assert agent.turns[1][-1] == {"role": "user", "content": NEVER_SUBMITTED}
+    assert len(agent.turns) == refusals + 1
+
+
+def test_the_guard_keeps_the_model_working_after_a_run(agent, run, fake_pytest):
+    agent.script[:] = [
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _assistant(content="done"),
+        _assistant(content="done"),
+        _assistant(content="done"),
+    ]
+    _, conversation = run()
+
+    assert conversation.ended
+    assert fake_pytest == [SUITE]
+    assert agent.turns[2][-1] == {"role": "user", "content": COVERED_42}
+    assert len(agent.turns) == 4
+
+
+def test_failed_turn_ends_the_session(agent, run, fake_pytest):
+    agent.script[:] = [None]
+    content, conversation = run()
+
+    assert not conversation.ended
+    assert content is None
+    assert fake_pytest == []
+
+
+def test_turn_bound_ends_the_session(agent, run):
+    agent.script[:] = [_assistant(tool_calls=[("read_suite", {})])] * 3
+    _, conversation = run(max_turns=3)
+
+    assert not conversation.ended
+    assert len(agent.turns) == 3
+
+
+def test_repeated_context_call_is_refused_until_a_submission(agent, run, fake_pytest):
+    agent.script[:] = [
+        _assistant(tool_calls=[("list_modules", {})]),
+        _assistant(tool_calls=[("list_modules", {})]),
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _assistant(tool_calls=[("list_modules", {})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert fake_pytest == [SUITE]
+    assert agent.turns[2][-1]["content"] == REPEAT_REFUSAL
+    assert agent.turns[4][-1]["content"].startswith(f"# modules analysed for `{SUT}`")
+
+
+def test_repeated_refusals_withdraw_the_context_tools(agent, run):
+    agent.script[:] = [_assistant(tool_calls=[("list_modules", {})])] * 4 + [
+        _assistant(content="done")
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert agent.turns[2][-1]["content"] == REPEAT_REFUSAL
+    assert agent.turns[3][-1]["content"] == REPEAT_REFUSAL
+    assert agent.turns[4][-1]["content"] == WITHDRAWN
+    assert [s["function"]["name"] for s in agent.requests[0].tools] == ALL_SCHEMAS
+    assert [s["function"]["name"] for s in agent.requests[4].tools] == [
+        name for name in SUITE_SCHEMAS if name != "run_python"
+    ]
+
+
+def test_a_new_call_resets_the_repeat_counter(agent, run):
+    agent.script[:] = [
+        _assistant(tool_calls=[("list_modules", {})]),
+        _assistant(tool_calls=[("list_modules", {})]),
+        _assistant(tool_calls=[("list_modules", {"offset": 1})]),
+        _assistant(tool_calls=[("list_modules", {})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert agent.turns[2][-1]["content"] == REPEAT_REFUSAL
+    assert agent.turns[4][-1]["content"] == REPEAT_REFUSAL
+    assert "list_modules" in [s["function"]["name"] for s in agent.requests[-1].tools]
+
+
+def test_context_tool_budget_withdraws_the_context_tools(agent, run, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "context_tools_max_calls", 1)
+    agent.script[:] = [
+        _assistant(tool_calls=[("list_modules", {})]),
+        _assistant(tool_calls=[("list_modules", {"offset": 1})]),
+        _assistant(tool_calls=[("read_suite", {})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert agent.turns[2][-1]["content"] == BUDGET_EXHAUSTED
+    assert agent.requests[2].tools is not None
+    third_tools = [s["function"]["name"] for s in agent.requests[2].tools]
+
+    assert "list_modules" not in third_tools
+    assert "read_suite" in third_tools
+
+
+def test_read_only_model_meets_the_write_first_guard(agent, run):
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 3, 5, 7, 9)
+    ] + [_assistant(content="done")]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    refusal = agent.turns[-1][-1]
+
+    assert refusal["role"] == "tool"
+    assert refusal["content"] == WRITE_FIRST
+
+
+def test_probes_spend_the_write_first_budget(agent, run):
+    agent.script[:] = [
+        _assistant(tool_calls=[("run_python", {"code": f"print({i})"})]) for i in range(5)
+    ] + [_assistant(content="done")]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    refusal = agent.turns[-1][-1]
+
+    assert refusal["role"] == "tool"
+    assert refusal["content"] == WRITE_FIRST
+
+
+def test_writing_lifts_the_write_first_guard(agent, run, fake_pytest):
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 3, 5, 7)
+    ] + [
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _assistant(tool_calls=[("read_module", {"offset": 9})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert fake_pytest == [SUITE]
+    assert "   9 | " in agent.turns[-1][-1]["content"]
+
+
+def _read(symbol):
+    return _assistant(tool_calls=[("get_function_coverage", {"symbol": symbol})])
+
+
+def _identical_reads():
+    """Five drills into uncovered callables: five times the no-coverage notice."""
+    return [_read(symbol) for symbol in ("add", "mul", "Calc", "missing", "other")]
+
+
+def test_identical_answers_restart_the_conversation(agent, run):
+    agent.script[:] = (
+        [_assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})])]
+        + _identical_reads() * 2
+        + [_assistant(content="never reached")]
+    )
+    _, conversation = run()
+
+    assert not conversation.ended
+    restarts = [
+        turn
+        for turn in agent.turns
+        if len(turn) == 3
+        and turn[0]["role"] == "system"
+        and "fresh conversation" in turn[2]["content"]
+    ]
+
+    assert len(restarts) == 1
+    assert len(agent.turns) == 1 + 2 * llmagent._MAX_IDENTICAL_RESULTS
+
+
+def test_identical_suite_calls_restart_then_end(agent, run, fake_pytest):
+    submitting = _assistant(tool_calls=[("submit_suite", {})])
+    agent.script[:] = [_assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})])] + [
+        submitting
+    ] * (2 * llmagent._MAX_IDENTICAL_SUITE_LOOPS)
+    _, conversation = run()
+
+    assert not conversation.ended
+    assert fake_pytest == [SUITE]
+    assert len(agent.turns) == 1 + 2 * llmagent._MAX_IDENTICAL_SUITE_LOOPS
+
+
+def test_a_restart_serves_a_seen_call_once_more(agent, run):
+    agent.script[:] = [
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        *_identical_reads(),
+        _read("add"),
+        _assistant(tool_calls=[("read_suite", {})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert agent.turns[7][-1]["content"].endswith(NO_TESTS)
+    assert agent.turns[8][-1]["content"].startswith("Your suite (2 lines")
+
+
+def test_a_model_that_varies_is_never_broken(agent, run):
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 11, 14, 21, 24)
+    ] + [_assistant(content="done")]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert len(agent.turns) == 6
+
+
+def test_records_trace_the_new_input_and_the_tool_calls(agent, run, fake_pytest, monkeypatch):
+    records = []
+    monkeypatch.setattr(llmagent, "write_record", records.append)
+    agent.script[:] = [
+        _assistant(tool_calls=[("list_modules", {})]),
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _assistant(content="done"),
+        _assistant(content="done"),
+        _assistant(content="done"),
+    ]
+    _, conversation = run()
+
+    assert conversation.ended
+    assert len(records) == 5
+    assert records[0].purpose == "harness"
+    assert [message["role"] for message in records[0].prompt] == ["system", "user"]
+    assert [call["name"] for call in records[0].tool_calls] == ["list_modules"]
+    assert records[0].tool_calls[0]["result_chars"] == len(agent.turns[1][-1]["content"])
+    assert "result" not in records[0].tool_calls[0]
+    assert [message["role"] for message in records[1].prompt] == ["tool"]
+    assert [call["name"] for call in records[1].tool_calls] == ["write_suite"]
+    assert records[2].tool_calls is None
+    assert [message["role"] for message in records[3].prompt] == ["user"]
+    assert records[3].prompt[0]["content"] == COVERED_42
+    assert fake_pytest == [SUITE]
+
+
+def test_only_context_calls_count_toward_the_tool_stat(agent, run, fake_pytest):
+    agent.script[:] = [
+        _assistant(tool_calls=[("list_modules", {})]),
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, _ = run()
+
+    assert _value(RuntimeVariable.LLMContextToolCalls) == 1
+    assert fake_pytest == [SUITE]
+
+
+def test_an_unknown_tool_gets_a_notice(agent, run):
+    agent.script[:] = [
+        _assistant(tool_calls=[("frobnicate", {})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert agent.turns[1][-1]["content"].startswith("Unknown tool 'frobnicate'")
+
+
+def test_a_mis_shaped_call_answers_the_call_shape(agent, run):
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_module", {"nonsense": 1})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    answer = agent.turns[1][-1]["content"]
+
+    assert answer.startswith("error: ReadModuleTool.__call__()")
+    assert "def read_module(" in answer
+
+
+def test_an_output_cut_continues_from_its_partial_text(agent, run, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", True)
+    agent.script[:] = [
+        _message(content="def test_a():\n    with pytest.er", finish_reason="length"),
+        _assistant(content="done"),
+    ]
+    _, conversation = _run_streamed(agent, run)
+
+    assert conversation.ended
+    second = agent.turns[1]
+
+    assert second[-2] == {"role": "assistant", "content": "def test_a():\n    with pytest.er"}
+    assert "tool_calls" not in second[-2]
+    assert second[-1] == {"role": "user", "content": OUTPUT_LIMIT}
+
+
+def test_a_cut_off_block_is_offered_through_the_backup(agent, run, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", True)
+    agent.script[:] = [
+        _message(content="```python\ndef test_a():", finish_reason="length"),
+        _assistant(tool_calls=[("use_backup", {})]),
+        _assistant(content="done"),
+    ]
+    _, conversation = _run_streamed(agent, run)
+
+    assert conversation.ended
+    assert agent.turns[1][-1]["content"] == OUTPUT_LIMIT + BACKUP_KEPT
+    assert agent.turns[2][-1]["content"].startswith("use_backup: the banked text is appended")
+    assert conversation.suite_source == "def test_a():\n"
+
+
+def test_output_limit_continuations_are_bounded(agent, run, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", True)
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_output_limit_continuations", 1
+    )
+    monkeypatch.setattr(llmagent, "_MAX_EMPTY_SESSION_REFUSALS", 0)
+    agent.script[:] = [
+        _message(content="a", finish_reason="length"),
+        _message(content="ab", finish_reason="length"),
+        _message(content="abc", finish_reason="length"),
+    ]
+    _, conversation = _run_streamed(agent, run)
+
+    assert conversation.ended
+    notices = sum(
+        message.get("content") == OUTPUT_LIMIT for turn in agent.turns for message in turn
+    )
+
+    assert notices == 1
+
+
+def test_a_dead_stream_with_text_is_a_cut_off(agent, run, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", True)
+    agent.script[:] = [
+        _message(content="def test_a():\n    ret"),
+        _assistant(content="done"),
+    ]
+    _, conversation = _run_streamed(agent, run, stream_error=True)
+
+    assert conversation.ended
+    assert agent.turns[1][-2]["content"] == "def test_a():\n    ret"
+    assert agent.turns[1][-1] == {"role": "user", "content": OUTPUT_LIMIT}
+
+
+def test_streamed_turns_send_the_output_cap(agent, run, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", True)
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "harness_max_output_tokens", 8192
+    )
+    agent.script[:] = [_assistant(content="done")]
+    _, conversation = _run_streamed(agent, run)
+
+    assert conversation.ended
+    assert agent.requests[0].max_tokens == 8192
+
+
+def test_a_continuation_records_its_parent_call(agent, run, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", True)
+    agent.script[:] = [
+        _message(content="def test_a(", finish_reason="length"),
+        _assistant(tool_calls=[("budget_left", {})]),
+        _assistant(content="done"),
+    ]
+    records = []
+    monkeypatch.setattr(llmagent, "write_record", records.append)
+    _, conversation = _run_streamed(agent, run)
+
+    assert conversation.ended
+    assert records[0].parent_call_id is None
+    assert records[1].parent_call_id == records[0].call_id
+    assert records[2].parent_call_id is None
+
+
+def guards_for(conversation):
+    """A session whose guards judge one conversation state."""
+    return llmagent._HarnessSession(_request(), None, conversation, {}, stream_turns=False)
+
+
+def test_the_finish_guard_refuses_to_end_an_unmeasured_session(conversation):
+    guards = guards_for(conversation)
+
+    for _ in range(llmagent._MAX_EMPTY_SESSION_REFUSALS):
+        assert guards.finish_guard() == NEVER_SUBMITTED
+
+    assert guards.finish_guard() is None
+
+
+def test_a_banked_backup_is_offered_by_the_empty_session_guard(conversation):
+    conversation.backup = "def test_a():\n    ass"
+
+    assert guards_for(conversation).finish_guard() == BANKED
+
+
+def test_the_finish_guard_judges_the_last_run(conversation):
+    guards = guards_for(conversation)
+    conversation.pytest_runs = 1
+    conversation.last_run = {
+        "exit": 1,
+        "percent": 40.0,
+        "outcomes": {"test_a": "FAILED"},
+        "output": "",
+    }
+
+    assert guards.finish_guard() == FAILED_1
+    guards.guard_refusals = llmagent._MAX_GUARD_REFUSALS + 5
+    assert guards.finish_guard() is None
+
+    conversation.last_run = {
+        "exit": 0,
+        "percent": 62.0,
+        "outcomes": {"test_a": "PASSED"},
+        "output": "",
+    }
+    guards.guard_refusals = 0
+
+    assert guards.finish_guard() == COVERED_62
+
+
+def test_the_finish_guard_ends_a_dead_session(conversation):
+    conversation.deadline = time.monotonic() - 1
+
+    assert guards_for(conversation).finish_guard() is None
+
+
+def test_a_second_empty_commit_gets_the_escape(agent, run):
+    agent.script[:] = [
+        _assistant(content="I will write the tests now.", tool_calls=[("write_suite", {})]),
+        _assistant(content="still nothing", tool_calls=[("write_suite", {})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert agent.turns[1][-1]["content"] == NO_BLOCK
+    assert agent.turns[2][-1]["content"] == NO_BLOCK + ESCAPE
+
+
+def test_the_edit_tools_nudge_after_three_unrun_edits(agent, run):
+    added = (
+        "replace_test: added {0}, your suite has {1} test functions. Call submit_suite to run them."
+    )
+    agent.script[:] = [
+        _assistant(
+            content=SUITE_BLOCK,
+            tool_calls=[
+                (
+                    "replace_test",
+                    {"name": f"test_{i}", "code": f"def test_{i}():\n    pass\n"},
+                )
+            ],
+        )
+        for i in range(llmagent._UNRUN_EDIT_NUDGE)
+    ] + [_assistant(content="done")]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert agent.turns[1][-1]["content"] == added.format("test_0", 1)
+    assert agent.turns[2][-1]["content"] == added.format("test_1", 2)
+    assert agent.turns[3][-1]["content"] == added.format("test_2", 3) + NUDGE

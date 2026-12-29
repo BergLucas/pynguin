@@ -1375,6 +1375,37 @@ class LLMConfiguration:
     ``STUB`` a ``.pyi``-style stub.  If the source cannot be read, signatures taken
     from the imported module are sent instead."""
 
+    context_tools_max_calls: int | None = None
+    """The maximum number of context-tool calls a tool-calling conversation may
+    make.  ``None`` (default) does not cap the calls: the model decides, bounded by
+    ``harness_max_turns``.  A number withdraws the context tools from the
+    conversation once the budget is spent, the harness tools stay available
+    either way."""
+
+    harness_max_turns: int = 75
+    """The maximum number of assistant turns in the harness conversation,
+    counting turns with tool calls and the final answer.  Bounds the agent loop
+    independently of the tool-call budget."""
+
+    harness_stream_turns: bool = True
+    """Whether the harness conversation streams its turns.  With it, the per-attempt
+    timeout bounds the silence BETWEEN chunks, so a long generation that keeps producing
+    tokens is no longer killed for length.  It also lets a cut-off turn keep the text
+    generated so far (see ``harness_max_output_tokens``)."""
+
+    harness_max_output_tokens: int = 8192
+    """The ``max_tokens`` cap of one streamed harness turn.  A turn cut off by
+    this cap answers with ``finish_reason=length`` and the conversation
+    continues it from its own partial text (up to ``harness_output_limit_continuations``
+    continuations), so a big suite costs several streamed turns instead of one request
+    long enough to hit ``request_timeout``. 0 sends no cap."""
+
+    harness_output_limit_continuations: int = 2
+    """How often a harness turn cut off at the output-token cap is continued
+    before the conversation treats the next cut-off as the model's answer: a
+    model that cannot finish inside ``harness_output_limit_continuations`` continuations
+    will not finish at all."""
+
     max_retries: int = 8
     """The maximum number of retries for LLM requests."""
 

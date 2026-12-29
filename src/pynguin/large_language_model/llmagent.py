@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import datetime
 import inspect
@@ -65,6 +66,8 @@ from pynguin.large_language_model.tools import (
     Tool,
     UseBackupTool,
     WriteSuiteTool,
+    get_test_function_names,
+    run_suite,
 )
 from pynguin.large_language_model.tracing import (
     CallOutcome,
@@ -1440,14 +1443,24 @@ class LLMAgent:  # noqa: PLR0904
 
         for _ in range(max(2, max_turns)):
             if self._run_harness_turn(session):
-                return session.content, session.conversation
+                break
+        else:
+            _logger.warning(
+                "The harness conversation reached its %d-turn bound.",
+                max_turns,
+            )
 
-        _logger.warning(
-            "The harness conversation reached its %d-turn bound.",
-            max_turns,
-        )
+        if conversation.unrun_edits and get_test_function_names(conversation.suite_source):
+            _logger.info("The conversation ended with unrun suite edits; running them once.")
 
-        return session.content, session.conversation
+            measured = copy.copy(conversation)
+
+            run_suite(conversation)
+
+            if conversation.last_run.get("percent", 0.0) < measured.last_run.get("percent", 0.0):
+                conversation = measured
+
+        return session.content, conversation
 
     def _sync_usage(self) -> None:
         """Copies the client's cumulative usage into the agent's counters."""

@@ -850,3 +850,69 @@ def test_the_edit_tools_nudge_after_three_unrun_edits(agent, run):
     assert agent.turns[1][-1]["content"] == added.format("test_0", 1)
     assert agent.turns[2][-1]["content"] == added.format("test_1", 2)
     assert agent.turns[3][-1]["content"] == added.format("test_2", 3) + NUDGE
+
+
+def test_edits_left_unrun_are_run_once_at_the_end(agent, run, fake_pytest):
+    agent.script[:] = [
+        _assistant(
+            content=SUITE_BLOCK,
+            tool_calls=[("replace_test", {"name": "test_add_zero", "code": SUITE})],
+        ),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert conversation.unrun_edits == 0
+    assert conversation.pytest_runs == 1
+    assert fake_pytest == [SUITE]
+
+
+def test_a_breaking_edit_at_the_end_keeps_the_better_coverage(agent, run, monkeypatch):
+    fixed = "import no_such_module_xyz\n\n\ndef test_add_zero():\n    assert 0 == 0\n"
+    n = 0
+
+    def fake_exec_pytest(_conversation, *_):
+        nonlocal n
+        n += 1
+
+        return {
+            "exit": 0 if n == 1 else 2,
+            "percent": 42.0 if n == 1 else 0.0,
+            "outcomes": {},
+            "output": "",
+        }
+
+    monkeypatch.setattr(tools_module, "_exec_pytest", fake_exec_pytest)
+    agent.script[:] = [
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        _assistant(tool_calls=[("submit_suite", {})]),
+        _assistant(tool_calls=[("replace_test", {"name": "test_add_zero", "code": fixed})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert n == 2
+    assert conversation.pytest_runs == 1
+    assert conversation.suite_source == fixed
+    assert conversation.last_run["percent"] == 42.0
+
+
+def test_a_run_at_the_end_of_the_session_still_gets_its_edits_run(agent, run, fake_pytest):
+    fixed = "def test_add_zero():\n    assert 1 == 1\n"
+    agent.script[:] = [
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        _assistant(tool_calls=[("submit_suite", {})]),
+        _assistant(tool_calls=[("replace_test", {"name": "test_add_zero", "code": fixed})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    _, conversation = run()
+
+    assert conversation.ended
+    assert conversation.pytest_runs == 2
+    assert conversation.suite_source == fixed
+    assert fake_pytest == [SUITE, fixed]

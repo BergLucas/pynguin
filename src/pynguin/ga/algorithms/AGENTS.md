@@ -20,6 +20,7 @@ algorithms/
 ├── mosaalgorithm.py                # Many-Objective Sorting Algorithm
 ├── llmosalgorithm.py               # LLM-guided MOSA variant
 ├── llmonlyalgorithm.py             # LLM-only baselines (Algorithm.LLM)
+├── llmharnessalgorithm.py          # Agentic LLM harness (Algorithm.LLM_HARNESS)
 ├── mioalgorithm.py                 # Many Independent Objective algorithm
 ├── wholesuitealgorithm.py          # Traditional whole-suite evolution
 ├── randomalgorithm.py              # Randoop-style feedback-directed random
@@ -237,6 +238,20 @@ its deserialisation, conversation repair, execution and target selection.
   the test. `generator.finalize_generation_result` skips
   assertion generation and minimisation for `LLM` and only removes the assertions that do not
   hold (`NonHoldingAssertionRemover`).
+
+## LLM Harness
+
+**File**: `llmharnessalgorithm.py` (`Algorithm.LLM_HARNESS`)
+
+Drives the LLM as an agentic harness: one persistent tool-calling conversation
+(`LLMAgent.generate_tests_with_tools`) over the context and suite tools of
+`large_language_model/tools.py`. The model reads the module, writes suites, and runs them
+through `submit_suite`, a real pytest subprocess under coverage.py. Subclasses
+`LLMOnlyAlgorithm` only for the agent and statistics plumbing: the archive stays empty, and
+`generator.finalize_generation_result` exports the model's last suite source verbatim
+(`raw_export_source`) with no deserialisation, assertions or minimisation. The wall-clock
+budget comes from the `MaxSearchTimeStoppingCondition` (`search_deadline`), shared with the
+conversation's finish guard and the `budget_left` tool.
 
 ## MIO Algorithm
 

@@ -45,6 +45,13 @@ class Algorithm(str, enum.Enum):
     The LLM-authored assertions are kept; Pynguin generates no assertions and does not
     minimise the tests."""
 
+    LLM_HARNESS = "LLM_HARNESS"
+    """Drive an LLM as an agentic test-generation harness: one persistent
+    conversation in which the model writes test suites, submits them to a real
+    pytest run under coverage.py, and iterates on the reported per-test results
+    and coverage while reading the module through the context tools.  The
+    exported suite is the source the model submitted, verbatim."""
+
     MIO = "MIO"
     """The MIO test suite generation algorithm (cf. Andrea Arcuri. Many Independent
     Objective (MIO) Algorithm for Test Suite Generation.  Proc. SBSE 2017)."""

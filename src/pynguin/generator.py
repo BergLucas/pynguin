@@ -75,6 +75,7 @@ from pynguin.ga.algorithms.speciation import SpeciationOptions
 from pynguin.instrumentation.machinery import InstrumentationFinder, install_import_hook
 from pynguin.instrumentation.tracer import SubjectProperties
 from pynguin.islands.population_allocation import minimum_island_population_size
+from pynguin.large_language_model.tools import get_test_function_names
 from pynguin.testcase import export
 from pynguin.testcase.execution import (
     RemoteAssertionExecutionObserver,
@@ -1427,6 +1428,44 @@ def _generate_and_minimize(
         _LOGGER.exception("Minimization failed: %s", ex)
 
 
+def _finalize_pytest_harness(
+    source: str,
+    coverage: float,
+    test_cluster: ModuleTestCluster,
+) -> ReturnCode:
+    """Finalises a harness run: the suite file is already the export.
+
+    Args:
+        source: The suite source the model last ran.
+        coverage: The coverage percent of its last measured run.
+        test_cluster: The run's test cluster (for the cluster statistics).
+
+    Returns:
+        ``OK`` when the suite holds at least one test function, else
+        ``NO_TESTS_GENERATED``.
+    """
+    output_dir = Path(config.configuration.test_case_output.output_path).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    module_name = config.configuration.module_name
+    target_file = output_dir / f"test_{module_name.rsplit('.', 1)[-1]}.py"
+    target_file.write_text(source, encoding="utf-8")
+
+    names = get_test_function_names(source)
+    stat.track_output_variable(RuntimeVariable.Coverage, coverage)
+    stat.track_output_variable(RuntimeVariable.Size, len(names))
+    stat.track_output_variable(RuntimeVariable.FinalSize, len(names))
+
+    _collect_miscellaneous_statistics(test_cluster)
+
+    if not stat.write_statistics():
+        _LOGGER.error("Failed to write statistics data")
+
+    if not names:
+        return ReturnCode.NO_TESTS_GENERATED
+
+    return ReturnCode.OK
+
+
 def finalize_generation_result(  # noqa: C901, PLR0917
     algorithm: GenerationAlgorithm,
     executor: TestCaseExecutor,
@@ -1453,6 +1492,16 @@ def finalize_generation_result(  # noqa: C901, PLR0917
     Returns:
         The result of exporting the finalized test suite.
     """
+    raw_export = getattr(algorithm, "raw_export_source", None)
+
+    if isinstance(raw_export, str):
+        last_run = getattr(algorithm, "last_run", None) or {}
+        return _finalize_pytest_harness(
+            raw_export,
+            float(last_run.get("percent") or 0.0),
+            test_cluster,
+        )
+
     _track_search_metrics(algorithm, generation_result, coverage_metrics)
 
     if config.configuration.algorithm == config.Algorithm.LLM:

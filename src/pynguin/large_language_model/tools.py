@@ -9,18 +9,25 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import hashlib
+import importlib
 import inspect
+import json
 import logging
 import operator
+import os
 import re
+import subprocess  # noqa: S404
+import sys
+import tempfile
+import time
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    from pynguin.utils.report import CoverageReport, LineAnnotation
+import pynguin.configuration as config
+from pynguin.utils.report import CoverageEntry, CoverageReport, LineAnnotation
 
 _logger = logging.getLogger(__name__)
 
@@ -30,6 +37,12 @@ COVERAGE_LIMIT = 15
 OUTLINE_LIMIT = 100
 MODULES_LIMIT = 100
 MAX_RESULT_CHARS = 25000
+_PYTEST_TIMEOUT = 300
+_PYTEST_TIMEOUT_GRACE = 30
+_COVERAGE_JSON_TIMEOUT = 60
+_FAILURE_TAIL_CHARS = 5000
+_RUN_PYTHON_TIMEOUT = 30
+_PROBE_OUTPUT_CHARS = 4000
 
 _SYMBOL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
@@ -45,27 +58,27 @@ _NO_TESTS_MESSAGE = (
     "the module outline and write your tests from it."
 )
 
+_BLOCK_FENCE = re.compile(r"^[ \t]*```[ \t]*[A-Za-z0-9_+-]*[ \t]*$", re.MULTILINE)
 
-class Tool(Protocol):
-    """One tool of a test-generation conversation.
+_UNRUN_EDIT_NUDGE = 3
+_MAX_GUARD_REFUSALS = 2
+_MAX_EMPTY_SESSION_REFUSALS = 5
+_MAX_EMPTY_COMMIT_REFUSALS = 2
 
-    The schema is what the model is offered: calling the tool with the
-    JSON-decoded arguments of a model's call returns the result message for
-    the model, errors described to it rather than raised.
-    """
+_EMPTY_COMMIT_ESCAPE = (
+    "You have now tried this twice without writing the block. Do it "
+    "differently: add the tests one function at a time with "
+    "replace_test(name=..., code=...), which takes the function source as an "
+    "argument, no code block needed, then call submit_suite."
+)
 
-    schema: dict[str, Any]
-
-    def __call__(self, **arguments: Any) -> str:
-        """Answers one call of this tool with the model's JSON arguments.
-
-        Args:
-            **arguments: The model's JSON-decoded arguments.
-
-        Returns:
-            The result message for the model, or an error description.
-        """
-        ...
+_COLLECTION_ERROR_RECIPE = (
+    "A collection error means pytest could not even import your file, so "
+    "none of your tests ran. Fix the syntax error the traceback names, or, "
+    "if a module-level import names a package that is not installed, drop "
+    "it and stub it inside the tests that need it, before importing the "
+    "module under test: sys.modules['<package>'] = unittest.mock.MagicMock()."
+)
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -270,6 +283,667 @@ def _paginate(
         return start, page, f"\n# {rest} more {noun}s{more}: {again}"
 
     return start, page, "\n# end of the list"
+
+
+def _join_suite(source: str, block: str) -> str:
+    """Appends one block of suite source to another with the right spacing.
+
+    Args:
+        source: The suite source to append to, possibly empty.
+        block: The block to append; its outer blank lines are dropped.
+
+    Returns:
+        The joined suite source.
+    """
+    if not source or source.endswith("\n\n"):
+        joiner = ""
+    elif source.endswith("\n"):
+        joiner = "\n"
+    else:
+        joiner = "\n\n"
+
+    return f"{source}{joiner}{block.strip()}\n"
+
+
+def _pytest_outcomes(output: str) -> dict[str, str]:
+    """The per-test outcome lines of a ``pytest -q -rA`` run's output.
+
+    Args:
+        output: The captured pytest output.
+
+    Returns:
+        The dict of test name to status, empty when the run collected nothing.
+    """
+    outcomes: dict[str, str] = {}
+    rank = {"PASSED": 0, "SKIPPED": 1, "XFAIL": 1, "XPASS": 2, "FAILED": 3, "ERROR": 4}
+
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in rank and "::" in parts[1]:
+            status = parts[0]
+            name = parts[1].rsplit("::", 1)[-1]
+            if rank[status] >= rank.get(outcomes.get(name, ""), -1):
+                outcomes[name] = status
+
+    return outcomes
+
+
+def _test_function_names(source: str) -> list[str]:
+    """The module-level test function names of a suite source, in order.
+
+    Args:
+        source: The suite source code (may be empty or unparseable).
+
+    Returns:
+        The ``test_...`` function names, or an empty list when the source does
+        not parse.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    return [
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test")
+    ]
+
+
+def _defines_function(source: str, name: str) -> bool:
+    """Whether the source is a module-level function with this name.
+
+    Args:
+        source: The code to parse (may not parse).
+        name: The function name to look for.
+
+    Returns:
+        True when the source parses to code holding a ``def name(...)``.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+
+    return any(isinstance(node, ast.FunctionDef) and node.name == name for node in tree.body)
+
+
+def _numbered_lines(lines: list[str], start: int, end: int, grep: str = "") -> list[str]:
+    """The 1-based numbered lines of ``lines[start..end]`` (inclusive).
+
+    Args:
+        lines: The source lines to number.
+        start: The first line to number, 1-based.
+        end: The last line to number, 1-based.
+        grep: Only keep lines containing this text (case-insensitive).
+
+    Returns:
+        The numbered lines, long ones truncated.
+    """
+    kept = []
+
+    for number in range(start, end + 1):
+        line = lines[number - 1]
+
+        if grep and grep.lower() not in line.lower():
+            continue
+
+        kept.append(f"{number:4d} | {line[:MAX_LINE_LEN]}")
+
+    return kept
+
+
+def _final_block(text: str) -> str | None:
+    """The last fenced code block of an answer, when nothing follows it.
+
+    A block left open by an answer cut off mid generation counts too.
+
+    Args:
+        text: The text of an assistant answer.
+
+    Returns:
+        The last block's text (possibly truncated), or None when the answer
+        holds no block at its end.
+    """
+    closed: tuple[str, int] | None = None
+    open_body: str | None = None
+    inside = False
+    body_start = 0
+
+    for fence in _BLOCK_FENCE.finditer(text):
+        if inside:
+            closed = (text[body_start : fence.start()], fence.end())
+        else:
+            body_start = text.find("\n", fence.start()) + 1
+        inside = not inside
+
+    if inside:
+        open_body = text[body_start:]
+
+    if open_body is not None:
+        return open_body or None
+
+    if closed is None or text[closed[1] :].strip():
+        return None
+
+    return closed[0] or None
+
+
+def _module_source_path() -> Path | None:
+    """The source file of the module under test.
+
+    Returns:
+        The file, or None when the module cannot be imported or has none.
+    """
+    with contextlib.suppress(Exception):
+        module = importlib.import_module(config.configuration.module_name)
+        source = inspect.getsourcefile(module) or getattr(module, "__file__", None)
+        if source and Path(source).is_file():
+            return Path(source)
+
+    return None
+
+
+class Conversation:
+    """The suite state one test-generation conversation shares.
+
+    The model's current answer, the suite source, the coverage report of the
+    last run, and the counters the finish_guard judges the model's attempt to
+    end against.
+    """
+
+    def __init__(self, deadline: float | None = None) -> None:
+        """Creates the conversation state.
+
+        Args:
+            deadline: The wall-clock deadline of the conversation, or *None*
+                for no deadline.
+        """
+        self.deadline = deadline
+        self.last_answer = ""
+        self.suite_source = ""
+        self.backup = ""
+        self.coverage: CoverageReport | None = None
+        self.last_run: dict[str, Any] = {}
+        self.pytest_runs = 0
+        self.last_run_digest = ""
+        self.last_failure_tail = ""
+        self.pytest_dir: Path | None = None
+        self.unrun_edits = 0
+        self.empty_commit_streak = 0
+        self.guard_refusals = 0
+        self.speed: float | None = None
+
+    def bank_backup(self, text: str) -> bool:
+        """Keeps the suite text of an answer that was cut off mid generation.
+
+        Args:
+            text: The partial answer text.
+
+        Returns:
+            True if a block was banked (the loop then says so in its notice).
+        """
+        block = _final_block(text)
+
+        if not block or not block.strip():
+            return False
+
+        self.backup = block
+
+        return True
+
+    def submit_guard(self, message: str) -> str:
+        """Counts one suite edit and pushes the model to submit past a bound.
+
+        Args:
+            message: The edit tool's result message.
+
+        Returns:
+            The message, with a stronger submit instruction when edits piled up.
+        """
+        self.unrun_edits += 1
+
+        if self.unrun_edits >= _UNRUN_EDIT_NUDGE:
+            return (
+                f"{message}\nNext concrete step: call submit_suite now to run "
+                f"these {self.unrun_edits} unrun edits. Their failures and "
+                "coverage are what your next edits should be based on."
+            )
+
+        return message
+
+    def finish_guard(self) -> str | None:
+        """Judges the model's attempt to end the conversation with a plain answer.
+
+        Returns:
+            None to end the conversation, or the message the model gets back.
+        """
+        deadline = self.deadline
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            return None
+
+        self.guard_refusals += 1
+        empty = self.pytest_runs == 0
+
+        if self.guard_refusals > (_MAX_EMPTY_SESSION_REFUSALS if empty else _MAX_GUARD_REFUSALS):
+            return None
+
+        if empty:
+            banked = (
+                " You have a banked half-suite from a cut-off answer: call "
+                "use_backup instead of writing it again."
+                if self.backup.strip()
+                else ""
+            )
+            return (
+                "You have not submitted any test yet, so nothing was ever run "
+                "or measured: that answer ends a run with no evidence it could "
+                "have gone further. Write one test with replace_test(name, "
+                "code) and run it with submit_suite now." + banked
+            )
+
+        run = self.last_run
+        outcomes: dict[str, str] = run.get("outcomes") or {}
+        failed = [name for name, status in outcomes.items() if status in {"FAILED", "ERROR"}]
+
+        if failed:
+            return (
+                f"{len(failed)} of your tests failed in the last pytest run "
+                f"({', '.join(failed[:5])}). Fix them with replace_test(name, "
+                "code) and submit_suite again. If a test asserts behaviour the "
+                "module truly does not have, delete it. When everything runs "
+                "and you cannot raise the coverage further, answer without a "
+                "tool call once more to end the session."
+            )
+
+        return (
+            f"The last pytest run covered {run.get('percent', 0):.0f}% of the "
+            "module. If you are confident nothing more can be covered, answer "
+            "without a tool call once more to end the session. Otherwise check "
+            "get_coverage_overview for the callables still uncovered and write "
+            "tests for them."
+        )
+
+
+def _run_suite(conversation: Conversation) -> str:
+    """Runs and measures the conversation's suite with real pytest, from the scored folder.
+
+    Args:
+        conversation: The conversation whose suite is run and whose state updates.
+
+    Returns:
+        The per-test and coverage report for the model.
+    """
+    python_code = conversation.suite_source
+
+    if not python_code.strip():
+        return "submit_suite: your suite is empty. Write it with write_suite first."
+
+    digest = hashlib.sha256(python_code.encode("utf-8")).hexdigest()
+
+    if digest == conversation.last_run_digest:
+        return (
+            f"submit_suite: your suite is UNCHANGED since your last run, so"
+            f" nothing re-ran: it still passes/fails exactly as reported: "
+            f"coverage {conversation.last_run.get('percent', 0):.0f}%. Change it "
+            "first: fix a failed test with replace_test(name, code), or add "
+            "a test for a callable get_coverage_overview still lists as "
+            "uncovered, then submit again."
+        )
+
+    tests_dir = Path(config.configuration.test_case_output.output_path)
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    module_alias_part = config.configuration.module_name.rsplit(".", 1)[-1]
+    suite_file = tests_dir / f"test_{module_alias_part}.py"
+    suite_file.write_text(python_code, encoding="utf-8")
+    conversation.pytest_dir = tests_dir
+    conversation.pytest_runs += 1
+    conversation.unrun_edits = 0
+
+    run = _exec_pytest(conversation, tests_dir, suite_file)
+    conversation.last_run = run
+    conversation.last_run_digest = digest
+    _refresh_coverage_snapshot(conversation)
+
+    return _pytest_report(conversation, python_code, run)
+
+
+def _exec_pytest(conversation: Conversation, tests_dir: Path, suite_file: Path) -> dict[str, Any]:
+    """Runs the suite file under coverage.py and parses its pytest outcome.
+
+    Args:
+        conversation: The conversation whose deadline bounds the run.
+        tests_dir: The folder to run pytest in (holds the suite file).
+        suite_file: The suite file to run.
+
+    Returns:
+        A dict with the exit code, coverage percent, per-test outcome
+        lines, and the tail of the pytest output.
+    """
+    # The subprocess must resolve the same module the conversation reads:
+    # it gets this process's sys.path through PYTHONPATH.
+    env = dict(os.environ)
+    joined = os.pathsep.join(sys.path)
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{existing}{os.pathsep}{joined}" if existing else joined
+
+    command = [
+        sys.executable,
+        "-m",
+        "coverage",
+        "run",
+        "--branch",
+        "--data-file",
+        ".coverage.harness",
+    ]
+
+    source_path = _module_source_path()
+    if source_path is not None:
+        command += ["--include", str(source_path)]
+
+    command += [
+        "-m",
+        "pytest",
+        suite_file.name,
+        "-q",
+        "-rA",
+        "--no-header",
+        "-p",
+        "no:cacheprovider",
+    ]
+    timeout = _pytest_timeout(conversation)
+
+    try:
+        proc = subprocess.run(  # noqa: S603
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=tests_dir,
+            env=env,
+            check=False,
+        )
+        output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired:
+        output = f"(the pytest run was killed after {timeout}s)"
+        exit_code = 124
+    except OSError as error:
+        output = f"(could not start pytest: {error})"
+        exit_code = 127
+
+    percent = _coverage_percent(tests_dir)
+
+    return {
+        "exit": exit_code,
+        "percent": percent,
+        "outcomes": _pytest_outcomes(output),
+        "output": output,
+    }
+
+
+def _pytest_timeout(conversation: Conversation) -> int:
+    """The seconds a single submit's pytest run may take.
+
+    A hanging test would otherwise sit on the conversation's remaining budget.
+
+    Args:
+        conversation: The conversation whose deadline bounds the run.
+
+    Returns:
+        The subprocess timeout in seconds.
+    """
+    deadline = conversation.deadline
+
+    if deadline is None:
+        return _PYTEST_TIMEOUT
+
+    allowed = deadline - time.monotonic() + _PYTEST_TIMEOUT_GRACE
+
+    return int(max(_PYTEST_TIMEOUT_GRACE, min(_PYTEST_TIMEOUT, allowed)))
+
+
+def _coverage_percent(tests_dir: Path) -> float:
+    """The module's coverage percent of the last ``coverage run`` in the folder.
+
+    Args:
+        tests_dir: The folder the ``coverage run`` wrote its data file into.
+
+    Returns:
+        The statement percent of the first measured file, 0.0 when nothing
+        measured.
+    """
+    json_file = tests_dir / "coverage.harness.json"
+
+    try:
+        subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-m",
+                "coverage",
+                "json",
+                "--data-file",
+                ".coverage.harness",
+                "-o",
+                json_file.name,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_COVERAGE_JSON_TIMEOUT,
+            cwd=tests_dir,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return 0.0
+
+    if not json_file.is_file():
+        return 0.0
+
+    try:
+        data = json.loads(json_file.read_text(errors="replace"))
+    except ValueError:
+        return 0.0
+
+    files: dict[str, Any] = data.get("files") or {}
+    entry: dict[str, Any] = next(iter(files.values()), {})
+    summary: dict[str, Any] = entry.get("summary") or {}
+
+    statements = summary.get("num_statements")
+
+    if statements:
+        return 100.0 * summary.get("covered_lines", 0) / statements
+
+    return 0.0
+
+
+def _branch_totals(entry: dict[str, Any]) -> dict[int, list[int]]:
+    """The branch outcomes of the lines the json's arcs start from.
+
+    Args:
+        entry: One file's entry of the ``coverage json`` output.
+
+    Returns:
+        The dict of line number to ``[taken, total]`` branch outcomes.
+    """
+    totals: dict[int, list[int]] = {}
+
+    for arc in entry.get("executed_branches") or []:
+        outcomes = totals.setdefault(arc[0], [0, 0])
+        outcomes[0] += 1
+        outcomes[1] += 1
+
+    for arc in entry.get("missing_branches") or []:
+        totals.setdefault(arc[0], [0, 0])[1] += 1
+
+    return totals
+
+
+def _coverage_json_entry(conversation: Conversation) -> tuple[list[str], dict[str, Any]]:
+    """The source and json entry of the file the last ``coverage run`` measured.
+
+    Args:
+        conversation: The conversation whose run folder holds the json report.
+
+    Returns:
+        The module's source lines and the first file's json entry.
+
+    Raises:
+        Exception: When the module or the json report cannot be read.
+    """
+    module = importlib.import_module(config.configuration.module_name)
+    source = inspect.getsourcelines(module)[0]
+    json_file = (conversation.pytest_dir or Path.cwd()) / "coverage.harness.json"
+    data = json.loads(json_file.read_text(errors="replace"))
+    files: dict[str, Any] = data.get("files") or {}
+
+    return source, next(iter(files.values()), {})
+
+
+def _refresh_coverage_snapshot(conversation: Conversation) -> None:
+    """Records the pytest run's coverage.py result as the coverage tools' report.
+
+    Args:
+        conversation: The conversation whose coverage report the tools answer from.
+    """
+    try:
+        source, entry = _coverage_json_entry(conversation)
+        executed = set(entry.get("executed_lines") or [])
+        missing = set(entry.get("missing_lines") or [])
+        branch_totals = _branch_totals(entry)
+    except Exception:  # noqa: BLE001
+        _logger.debug("Could not build the coverage snapshot from pytest", exc_info=True)
+        return
+
+    annotations = []
+    for index in range(len(source)):
+        line_no = index + 1
+        existing = 1 if line_no in executed | missing else 0
+        covered = 1 if line_no in executed else 0
+        entry_totals = CoverageEntry(covered=covered, existing=existing)
+        taken, total = branch_totals.get(line_no, [0, 0])
+        annotations.append(
+            LineAnnotation(
+                line_no,
+                entry_totals,
+                CoverageEntry(covered=taken, existing=total),
+                CoverageEntry(),
+                entry_totals,
+            )
+        )
+
+    existing_lines = len(executed) + len(missing)
+    conversation.coverage = CoverageReport(
+        module=config.configuration.module_name,
+        source=source,
+        branches=CoverageEntry(
+            covered=sum(t[0] for t in branch_totals.values()),
+            existing=sum(t[1] for t in branch_totals.values()),
+        ),
+        branchless_code_objects=CoverageEntry(),
+        lines=CoverageEntry(covered=len(executed), existing=existing_lines),
+        line_annotations=annotations,
+        line_coverage=len(executed) / existing_lines if existing_lines else 0.0,
+    )
+
+
+def _pytest_report(conversation: Conversation, python_code: str, run: dict[str, Any]) -> str:
+    """Builds the submit result message of a pytest run.
+
+    Args:
+        conversation: The conversation remembering the failure tail already shown.
+        python_code: The suite source that was run.
+        run: The outcome dict of ``_exec_pytest``.
+
+    Returns:
+        The report for the model: per-test outcome, coverage, failure detail.
+    """
+    outcomes: dict[str, str] = run["outcomes"]
+    tests = _test_function_names(python_code)
+    # parametrize expands test_a into test_a[1], test_a[2], ...: the base
+    # name owns its cases, which count as passed only when all of them did.
+    case_results: dict[str, set[str]] = {}
+
+    for name, status in outcomes.items():
+        case_results.setdefault(name.split("[", 1)[0], set()).add(status)
+
+    passed = [
+        name
+        for name in tests
+        if case_results.get(name) and case_results[name] <= {"PASSED", "SKIPPED", "XFAIL"}
+    ]
+    failed = [name for name in tests if name not in passed and case_results.get(name)]
+    parts = [
+        f"pytest ran your suite: {len(tests)} test functions, "
+        f"{len(passed)} passed, {len(failed)} failed "
+        f"(exit {run['exit']}). Module coverage {run['percent']:.0f}%."
+    ]
+
+    if outcomes:
+        known = set(tests)
+        lines = [
+            f"{status} {name}"
+            for name, status in outcomes.items()
+            if name.split("[", 1)[0] in known
+        ] or [f"{status} {name}" for name, status in list(outcomes.items())[:40]]
+        parts.append("Per test:\n" + "\n".join(lines[:60]))
+
+    if run["exit"] == 124:
+        parts.append(
+            "The suite hit the pytest timeout: split or delete the test that"
+            " hangs (an infinite loop inside the module is worth a test that "
+            "shows it with a bounded input)."
+        )
+
+    if not outcomes and "ERROR collecting" in run["output"]:
+        parts.append(_COLLECTION_ERROR_RECIPE)
+
+    if failed or run["exit"] not in {0, 1}:
+        tail = run["output"][-_FAILURE_TAIL_CHARS:]
+        # Compare without pytest's final "N failed in 4.20s" line: its
+        # timing moves on every run, the failures are what may repeat.
+        key = re.sub(r"\n?=*\s*\d[^=\n]* in [0-9][0-9:.msh]*\s*$", "", tail)
+        if key == conversation.last_failure_tail:
+            parts.append(
+                "Failures: the same failures as your last run (their "
+                "tracebacks are in the previous report). Fix the test the "
+                "traceback names with replace_test(name, code) before "
+                "submitting again."
+            )
+        else:
+            parts.append("Failures (fix each with replace_test(name, code)):\n" + tail)
+        conversation.last_failure_tail = key
+    else:
+        conversation.last_failure_tail = ""
+
+    if not tests:
+        parts.append(
+            "Your file defines no test_ functions: pytest collected nothing."
+            " Define module-level functions named test_<name>."
+        )
+
+    return "\n".join(parts)
+
+
+class Tool(Protocol):
+    """One tool of a test-generation conversation.
+
+    The schema is what the model is offered: calling the tool with the
+    JSON-decoded arguments of a model's call returns the result message for
+    the model, errors described to it rather than raised.
+    """
+
+    schema: dict[str, Any]
+
+    def __call__(self, **arguments: Any) -> str:
+        """Answers one call of this tool with the model's JSON arguments.
+
+        Args:
+            **arguments: The model's JSON-decoded arguments.
+
+        Returns:
+            The result message for the model, or an error description.
+        """
+        ...
 
 
 class ListModulesTool:
@@ -593,40 +1267,18 @@ class ReadModuleTool:
 
         end = min(start + count - 1, len(lines))
 
-        return _truncate_result(
-            self._numbered(target, lines, start, end, grep),
-            "read the lines of the callable you are about to test (their"
-            " numbers are in the outline), not the next chunk of the file",
-        )
+        kept = _numbered_lines(lines, start, end, grep)
 
-    @staticmethod
-    def _numbered(target: ModuleType, lines: list[str], start: int, end: int, grep: str) -> str:
-        """Formats ``lines[start..end]`` (1-based, inclusive) with line numbers.
-
-        Args:
-            target: The module whose lines are read.
-            lines: The module's source lines.
-            start: The first line to read, 1-based.
-            end: The last line to read, 1-based.
-            grep: Only keep lines containing this text (case-insensitive).
-
-        Returns:
-            The numbered lines, or a notice about the invalid or empty range.
-        """
-        kept = []
-
-        for number in range(start, end + 1):
-            line = lines[number - 1]
-
-            if grep and grep.lower() not in line.lower():
-                continue
-
-            kept.append(f"{number:4d} | {line[:MAX_LINE_LEN]}")
-
-        if not kept:
+        if grep and not kept:
             return f"(no line between {start} and {end} contains {grep!r})"
 
-        return f"# {target.__name__}, lines {start}-{end} of {len(lines)}\n" + "\n".join(kept)
+        header = f"# {target.__name__}, lines {start}-{end} of {len(lines)}"
+
+        return _truncate_result(
+            header + "\n" + "\n".join(kept),
+            "read the lines of the callable you are about to test (their"
+            " numbers are in the outline), not the next chunk of the file ",
+        )
 
 
 class GetCoverageOverviewTool:
@@ -661,7 +1313,7 @@ class GetCoverageOverviewTool:
         self,
         module_under_test: str,
         module: ModuleType | None,
-        get_coverage: Callable[[], CoverageReport | None],
+        conversation: Conversation,
     ) -> None:
         """Creates the tool.
 
@@ -669,12 +1321,12 @@ class GetCoverageOverviewTool:
             module_under_test: The name of the module under test.
             module: The module under test itself, the overview lists its
                 definitions from its source file.
-            get_coverage: The session's current coverage report, or None while
-                no test has run.
+            conversation: The conversation whose coverage report of the last
+                run this tool answers from.
         """
         self._module_name = module_under_test
         self._module = module
-        self._get_coverage = get_coverage
+        self._conversation = conversation
 
     def __call__(self, offset: int = 0, limit: int | None = None) -> str:
         """Shows per-callable coverage, least covered callables first, one slice.
@@ -689,7 +1341,7 @@ class GetCoverageOverviewTool:
             The module totals plus at most ``COVERAGE_LIMIT`` callables, or a
             notice.
         """
-        report = self._get_coverage()
+        report = self._conversation.coverage
 
         if report is None:
             return _NO_TESTS_MESSAGE
@@ -835,7 +1487,7 @@ class GetFunctionCoverageTool:
         self,
         module_under_test: str,
         module: ModuleType | None,
-        get_coverage: Callable[[], CoverageReport | None],
+        conversation: Conversation,
     ) -> None:
         """Creates the tool.
 
@@ -843,12 +1495,12 @@ class GetFunctionCoverageTool:
             module_under_test: The name of the module under test.
             module: The module under test itself, the overview lists its
                 definitions from its source file.
-            get_coverage: The session's current coverage report, or None while
-                no test has run.
+            conversation: The conversation whose coverage report of the last
+                run this tool answers from.
         """
         self._module_name = module_under_test
         self._module = module
-        self._get_coverage = get_coverage
+        self._conversation = conversation
 
     def __call__(self, symbol: str) -> str:
         """Shows one callable's source lines marked '+' (executed) or '-' (never).
@@ -859,7 +1511,7 @@ class GetFunctionCoverageTool:
         Returns:
             The annotated lines, or a notice.
         """
-        report = self._get_coverage()
+        report = self._conversation.coverage
 
         if report is None:
             return "get_function_coverage: " + _NO_TESTS_MESSAGE
@@ -966,3 +1618,697 @@ class GetFunctionCoverageTool:
             out.append(f"{number:4d} |{mark}{lines[number - 1][:MAX_LINE_LEN]}{extra}")
 
         return out
+
+
+class SubmitSuiteTool:
+    """The ``submit_suite`` tool: run the stored suite with real pytest."""
+
+    schema = _tool(
+        "submit_suite",
+        "Run your stored test suite with real pytest and coverage.py: every "
+        "test function of the file runs exactly as pytest runs it (fixtures, "
+        "parametrize, mocks all work) and the report gives each test's "
+        "PASSED/FAILED status, the module's coverage percent, and the full "
+        "failure tracebacks. Write or change the source first (write_suite, "
+        "replace_test, edit) then submit again after every few edits. Only "
+        "submitted tests score, and the coverage this tool reports is exactly "
+        "the coverage your suite is scored on.",
+        {},
+        [],
+    )
+
+    def __init__(self, conversation: Conversation) -> None:
+        """Creates the tool.
+
+        Args:
+            conversation: The conversation whose suite this tool runs and measures.
+        """
+        self._conversation = conversation
+
+    def __call__(self) -> str:
+        """Runs the suite source, measures it and reports the result.
+
+        Returns:
+            The per-test and coverage report for the model.
+        """
+        return _run_suite(self._conversation)
+
+
+class WriteSuiteTool:
+    """The ``write_suite`` tool: commit the whole suite source in one call."""
+
+    schema = _tool(
+        "write_suite",
+        "Commit the test suite you wrote in your message: end this message "
+        "with one ```python block holding the whole suite (the imports and "
+        "every test_ function) and call write_suite with no arguments. This "
+        "overwrites your suite with that block (prefer replace_test or edit "
+        "to change one test of an existing suite). The source is stored, not "
+        "run: call submit_suite to measure it, or pass run=true to write and "
+        "run in one call.",
+        {
+            "run": {
+                "type": "boolean",
+                "description": (
+                    "True runs the suite right away (like submit_suite) and "
+                    "answers with its coverage report. The default false "
+                    "only stores it."
+                ),
+            }
+        },
+        [],
+    )
+
+    def __init__(self, conversation: Conversation) -> None:
+        """Creates the tool.
+
+        Args:
+            conversation: The conversation whose suite source this tool commits to.
+        """
+        self._conversation = conversation
+
+    def __call__(self, *, run: bool = False) -> str:
+        """Commits the last code block of the model's current answer.
+
+        Args:
+            run: True runs the suite right away and reports its coverage.
+
+        Returns:
+            The result message for the model, the submit report when ``run``.
+        """
+        conversation = self._conversation
+        source = _final_block(conversation.last_answer) or ""
+
+        if not source.strip():
+            conversation.empty_commit_streak += 1
+            extra = ""
+
+            if conversation.empty_commit_streak >= _MAX_EMPTY_COMMIT_REFUSALS:
+                extra = _EMPTY_COMMIT_ESCAPE
+
+            return (
+                "write_suite: nothing to commit: your message held no "
+                "```python block. Put the FULL suite source (imports and "
+                "every test_ function) in one ```python block at the END of "
+                "THIS message and call write_suite again. A message that only "
+                f"announces the tests commits nothing.{' ' + extra if extra else ''}"
+            )
+
+        conversation.empty_commit_streak = 0
+        conversation.suite_source = source
+
+        if run:
+            return _run_suite(conversation)
+
+        return conversation.submit_guard(
+            f"write_suite: your suite source now holds "
+            f"{len(_test_function_names(source))} test functions. Call "
+            "submit_suite to run them."
+        )
+
+
+class UseBackupTool:
+    """The ``use_backup`` tool: take the text banked from a cut-off answer."""
+
+    schema = _tool(
+        "use_backup",
+        "Take the suite text kept when your last answer was cut off at the "
+        "output limit, instead of writing it again: with mode='append' "
+        "(default) it joins your current suite, with mode='overwrite' it "
+        "replaces it. The text may end mid statement: fix that with edit "
+        "then submit_suite.",
+        {
+            "mode": {
+                "type": "string",
+                "enum": ["append", "overwrite"],
+                "description": "How the kept text joins your suite. Default append.",
+            }
+        },
+        [],
+    )
+
+    def __init__(self, conversation: Conversation) -> None:
+        """Creates the tool.
+
+        Args:
+            conversation: The conversation holding the banked text and the suite.
+        """
+        self._conversation = conversation
+
+    def __call__(self, mode: str = "append") -> str:
+        """Joins or replaces the suite with the banked text.
+
+        Args:
+            mode: ``append`` onto the current suite (the default) or
+                ``overwrite`` it with the banked text.
+
+        Returns:
+            The result message for the model.
+        """
+        conversation = self._conversation
+
+        if not conversation.backup.strip():
+            return (
+                "use_backup: nothing is banked. The backup holds the suite "
+                "text of an answer cut off at the output limit. Keep writing "
+                "instead."
+            )
+
+        if str(mode).strip().lower() == "overwrite":
+            conversation.suite_source = conversation.backup
+            total = len(_test_function_names(conversation.suite_source))
+            return conversation.submit_guard(
+                f"use_backup: your suite source is now the banked text "
+                f"({len(conversation.backup.splitlines())} lines, {total} test "
+                "functions). Fix its cut-off end with edit then call "
+                "submit_suite to run it."
+            )
+
+        conversation.suite_source = _join_suite(conversation.suite_source, conversation.backup)
+        total = len(_test_function_names(conversation.suite_source))
+
+        return conversation.submit_guard(
+            f"use_backup: the banked text is appended to your suite "
+            f"({total} test functions). Fix its cut-off end with edit then "
+            "call submit_suite to run it."
+        )
+
+
+class ReadSuiteTool:
+    """The ``read_suite`` tool: the suite source with line numbers."""
+
+    schema = _tool(
+        "read_suite",
+        "Read your current test suite source: its imports and test functions, "
+        "as you last wrote it, with line numbers. Also shows which functions "
+        "ran cleanly at the last submit_suite.",
+        {
+            "offset": {
+                "type": "integer",
+                "description": "First line to show (1-based, default 1).",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "How many lines to show (default and cap 400).",
+            },
+        },
+        [],
+    )
+
+    def __init__(self, conversation: Conversation) -> None:
+        """Creates the tool.
+
+        Args:
+            conversation: The conversation whose suite source this tool reads.
+        """
+        self._conversation = conversation
+
+    def __call__(self, offset: int = 1, limit: int | None = None) -> str:
+        """Shows the suite source as numbered lines.
+
+        Args:
+            offset: The 1-based first line to show.
+            limit: How many lines to show, capped at ``MAX_LINES``.
+
+        Returns:
+            The numbered suite source, or a notice when it is still empty.
+        """
+        source = self._conversation.suite_source
+
+        if not source.strip():
+            return (
+                "read_suite: your suite is empty. Write the first test with "
+                "replace_test(name, code) then submit_suite to run it."
+            )
+
+        lines = source.splitlines()
+
+        try:
+            start = max(1, int(offset))
+            count = MAX_LINES if limit is None else min(MAX_LINES, max(1, int(limit)))
+        except (TypeError, ValueError):
+            start = 1
+            count = MAX_LINES
+
+        if start > len(lines):
+            return f"(the suite has {len(lines)} lines: offset={start} is out of range)"
+
+        end = min(len(lines), start + count - 1)
+        numbered = "\n".join(_numbered_lines(lines, start, end))
+        names = ", ".join(_test_function_names(source)) or "(none yet)"
+        header = f"Your suite ({len(lines)} lines, tests: {names}):"
+
+        if end == len(lines):
+            return f"{header}\n{numbered}"
+
+        next_page = f"read_suite(offset={end + 1})"
+        return f"{header}\n{numbered}\n[{len(lines) - end} more lines: {next_page}]"
+
+
+class ReplaceTestTool:
+    """The ``replace_test`` tool: replace, add or delete one test function."""
+
+    schema = _tool(
+        "replace_test",
+        "Replace one test function of your suite, or add one (a name not in "
+        "the suite yet is appended). Give the full new function, starting "
+        "with `def <name>(...)`. This is how you fix a failing test: replace "
+        "only that function, not the whole suite.",
+        {
+            "name": {
+                "type": "string",
+                "description": "The test function to replace or add.",
+            },
+            "code": {
+                "type": "string",
+                "description": "The full function source, as plain code.",
+            },
+            "delete": {
+                "type": "boolean",
+                "description": "True deletes the function instead of replacing it.",
+            },
+        },
+        ["name"],
+    )
+
+    def __init__(self, conversation: Conversation) -> None:
+        """Creates the tool.
+
+        Args:
+            conversation: The conversation whose suite source this tool edits.
+        """
+        self._conversation = conversation
+
+    def __call__(self, name: str = "", code: str = "", *, delete: bool = False) -> str:
+        """Replaces, appends or deletes one module-level test function.
+
+        Args:
+            name: The test function to replace, add or delete.
+            code: The full function source of the replacement or addition.
+            delete: True deletes the function instead of replacing it.
+
+        Returns:
+            The result message for the model.
+        """
+        conversation = self._conversation
+        name = str(name).strip()
+
+        if not name:
+            return "replace_test: pass the `name` of the test function."
+
+        if delete:
+            updated = self._deleted(conversation.suite_source, name)
+
+            if updated is None:
+                return f"replace_test: no function {name} in your suite to delete."
+
+            conversation.suite_source = updated
+            return conversation.submit_guard(
+                f"replace_test: deleted {name}. Call submit_suite to re-measure."
+            )
+
+        code = code if isinstance(code, str) else str(code)
+
+        if not code.strip():
+            return (
+                f"replace_test: `code` must hold the full function, starting with `def {name}():`."
+            )
+
+        updated = self._replaced(conversation.suite_source, name, code)
+
+        if updated is not None:
+            conversation.suite_source = updated
+            total = len(_test_function_names(conversation.suite_source))
+            return conversation.submit_guard(
+                f"replace_test: replaced {name}, your suite has {total} test "
+                "functions. Call submit_suite to run them."
+            )
+
+        if self._function_span(conversation.suite_source, name) is not None:
+            return (
+                f"replace_test: the replacement for {name} must be the full "
+                f"function `def {name}():...` and parse as Python. Nothing was "
+                "changed."
+            )
+
+        if not _defines_function(code, name):
+            return (
+                f"replace_test: `code` must be the new function itself, "
+                f"starting with `def {name}():`. Nothing was changed."
+            )
+
+        conversation.suite_source = _join_suite(conversation.suite_source, code)
+        total = len(_test_function_names(conversation.suite_source))
+
+        return conversation.submit_guard(
+            f"replace_test: added {name}, your suite has {total} test "
+            "functions. Call submit_suite to run them."
+        )
+
+    @staticmethod
+    def _function_span(source: str, name: str) -> tuple[int, int] | None:
+        """The line span of one module-level function of a suite source.
+
+        Args:
+            source: The suite source code.
+            name: The function name to locate.
+
+        Returns:
+            The first and last 1-based line of the function, decorators
+            included, or None when it does not parse or is not there.
+        """
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return None
+
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == name:
+                first = min(
+                    [node.lineno, *(d.lineno for d in node.decorator_list)], default=node.lineno
+                )
+                if node.end_lineno is None:
+                    return None
+
+                return first, node.end_lineno
+
+        return None
+
+    @staticmethod
+    def _replaced(source: str, name: str, code: str) -> str | None:
+        """Replaces one module-level function of a suite source with new code.
+
+        Args:
+            source: The suite source code.
+            name: The function to replace; it must exist in the source.
+            code: The source of the replacement function (a full ``def name(...)``).
+
+        Returns:
+            The new suite source, or None when the replacement does not parse
+            as a function with the same name.
+        """
+        span = ReplaceTestTool._function_span(source, name)
+
+        if span is None:
+            return None
+
+        replacement = code.strip("\n")
+
+        if not _defines_function(replacement, name):
+            return None
+
+        lines = source.splitlines(keepends=True)
+        first, last = span
+
+        return "".join(lines[: first - 1]) + replacement + "\n" + "".join(lines[last:])
+
+    @staticmethod
+    def _deleted(source: str, name: str) -> str | None:
+        """Deletes one module-level function of a suite source.
+
+        Args:
+            source: The suite source code.
+            name: The function to delete.
+
+        Returns:
+            The new suite source, or None when the source does not parse or
+            the function is not there.
+        """
+        span = ReplaceTestTool._function_span(source, name)
+
+        if span is None:
+            return None
+
+        lines = source.splitlines(keepends=True)
+        first, last = span
+
+        return "".join(lines[: first - 1]) + "".join(lines[last:])
+
+
+class EditTool:
+    """The ``edit`` tool: exact find/replace steps on the suite source."""
+
+    schema = _tool(
+        "edit",
+        "Find and replace exact text in your suite source: for imports, "
+        "constants, or a change inside a test function. Send a list of "
+        "edits, applied in order. Each `find` must match exactly (add "
+        "context if it does not), unless replace_all makes it replace every "
+        "occurrence. This cannot silently rewrite the wrong test.",
+        {
+            "edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "find": {
+                            "type": "string",
+                            "description": "The exact current text to replace.",
+                        },
+                        "replace": {
+                            "type": "string",
+                            "description": "The text to put in its place.",
+                        },
+                        "replace_all": {
+                            "type": "boolean",
+                            "description": (
+                                "True replaces every occurrence of `find`, not just a unique one."
+                            ),
+                        },
+                    },
+                    "required": ["find", "replace"],
+                    "additionalProperties": False,
+                },
+                "description": "The edits to apply to the suite source, in order.",
+            }
+        },
+        ["edits"],
+    )
+
+    def __init__(self, conversation: Conversation) -> None:
+        """Creates the tool.
+
+        Args:
+            conversation: The conversation whose suite source this tool edits.
+        """
+        self._conversation = conversation
+
+    def __call__(self, edits: list[Any] | None = None) -> str:
+        """Applies the find/replace steps to the suite source, in order.
+
+        A step that does not match fails the whole call and leaves the source
+        untouched.
+
+        Args:
+            edits: The find/replace steps to apply.
+
+        Returns:
+            The result message for the model.
+        """
+        if not isinstance(edits, list) or not edits:
+            return "edit: pass `edits`, a list of find/replace steps."
+
+        source = self._conversation.suite_source
+        applied = 0
+
+        for index, step in enumerate(edits):
+            if not isinstance(step, dict):
+                return f"edit: step {index + 1} is not a find/replace object."
+
+            find = str(step.get("find") or "")
+            replace = str(step.get("replace") or "")
+
+            if not find:
+                return f"edit: step {index + 1} has an empty `find`."
+
+            count = source.count(find)
+
+            if count == 0:
+                return (
+                    f"edit: step {index + 1}, the `find` text is not in your "
+                    "suite (it must match exactly, including indentation). "
+                    "read_suite shows the current source. Nothing was changed."
+                )
+
+            if count > 1 and not step.get("replace_all"):
+                return (
+                    f"edit: step {index + 1}, the `find` text occurs {count} "
+                    "times. Add surrounding lines so it matches exactly one "
+                    "place, or set replace_all. Nothing was changed."
+                )
+
+            if step.get("replace_all"):
+                source = source.replace(find, replace)
+            else:
+                source = source.replace(find, replace, 1)
+            applied += 1
+
+        self._conversation.suite_source = source
+
+        return self._conversation.submit_guard(
+            f"edit: applied {applied} edit{'s' if applied != 1 else ''}."
+            " Call submit_suite to run the suite again."
+        )
+
+
+class RunPythonTool:
+    """The ``run_python`` tool: a throwaway snippet in the module's environment."""
+
+    schema = _tool(
+        "run_python",
+        "Execute a throwaway Python snippet in the same environment as your "
+        "tests and report its stdout and traceback. With mode='pytest' the "
+        "snippet runs under pytest: use this to DEBUG a failing test (paste "
+        "the test into a probe and read its exact pytest traceback) or to "
+        "check a risky expectation before committing it. Do not use it to "
+        "explore the module before writing: exploration banks nothing, a "
+        "submitted test does.",
+        {
+            "code": {
+                "type": "string",
+                "description": "The snippet to execute. Import the module under test yourself.",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["plain", "pytest"],
+                "description": (
+                    "'plain' runs the snippet as a script (default), 'pytest' "
+                    "runs it as a test file and reports the pytest output."
+                ),
+            },
+        },
+        ["code"],
+    )
+
+    def __call__(self, code: str = "", mode: str = "plain") -> str:
+        """Executes the snippet in a subprocess and reports what it printed.
+
+        Args:
+            code: The snippet to execute.
+            mode: ``plain`` runs it as a script, ``pytest`` as a test file.
+
+        Returns:
+            The snippet's stdout and error, or the launch failure.
+        """
+        code = code if isinstance(code, str) else str(code)
+
+        if not code.strip():
+            return "run_python: pass Python code to execute."
+
+        as_pytest = str(mode).strip().lower() == "pytest"
+        label = "pytest" if as_pytest else "probe"
+
+        try:
+            if as_pytest:
+                # pytest only collects test_*.py, so the scratch file must be
+                # named for it; it runs inside the with, where the file is.
+                with tempfile.NamedTemporaryFile(
+                    mode="w", prefix="test_probe_", suffix=".py", encoding="utf-8"
+                ) as handle:
+                    handle.write(code)
+                    handle.flush()
+                    proc = subprocess.run(  # noqa: S603
+                        [
+                            sys.executable,
+                            "-m",
+                            "pytest",
+                            "-q",
+                            "--no-header",
+                            "-p",
+                            "no:cacheprovider",
+                            handle.name,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=_RUN_PYTHON_TIMEOUT,
+                        check=False,
+                    )
+            else:
+                proc = subprocess.run(  # noqa: S603
+                    [sys.executable, "-c", code],
+                    capture_output=True,
+                    text=True,
+                    timeout=_RUN_PYTHON_TIMEOUT,
+                    check=False,
+                )
+        except subprocess.TimeoutExpired:
+            return (
+                f"run_python: the snippet ran for {_RUN_PYTHON_TIMEOUT}s "
+                "without finishing (timeout)."
+            )
+        except OSError as error:
+            return f"run_python: could not start the probe process: {error}"
+
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        parts = [f"{label} exit={proc.returncode}"]
+
+        if out:
+            parts.append(f"stdout:\n{out[-_PROBE_OUTPUT_CHARS:]}")
+
+        if err:
+            parts.append(f"stderr:\n{err[-_PROBE_OUTPUT_CHARS:]}")
+
+        if not out and not err:
+            parts.append("(no output: print() what you want to see)")
+
+        return "\n".join(parts)
+
+
+class BudgetLeftTool:
+    """The ``budget_left`` tool: the conversation's wall-clock budget and speed."""
+
+    schema = _tool(
+        "budget_left",
+        "Report what is left of this session's wall-clock budget and your"
+        " generation speed (output tokens/s): how long you have before the "
+        "budget runs out and your unsubmitted work is lost. Call it before "
+        "starting anything long (a big suite) to decide how much you can "
+        "still afford.",
+        {},
+        [],
+    )
+
+    def __init__(self, conversation: Conversation) -> None:
+        """Creates the tool.
+
+        Args:
+            conversation: The conversation whose deadline and token rate this
+                tool reports.
+        """
+        self._conversation = conversation
+
+    def __call__(self) -> str:
+        """Reports the seconds left of the budget and the generation speed.
+
+        Returns:
+            The seconds left and the speed, or that no time limit is configured.
+        """
+        deadline = self._conversation.deadline
+
+        if deadline is None:
+            return f"budget_left: this session has no wall-clock limit; {self._speed_text()}."
+
+        left = deadline - time.monotonic()
+
+        if left <= 0:
+            return "budget_left: the budget is used up; submit anything left."
+
+        return f"budget_left: {left:.0f} of the budget's seconds are left; {self._speed_text()}."
+
+    def _speed_text(self) -> str:
+        """The conversation's output-token rate as prose.
+
+        Returns:
+            The rate with the test-writing hint, or that nothing is measurable
+            yet.
+        """
+        rate = self._conversation.speed
+
+        if rate is None or rate <= 0:
+            return "speed unknown (no completed LLM call yet)"
+
+        return (
+            f"speed {rate:.0f} output tokens/s so far (~50-100 tokens per test"
+            f" function, so about {rate / 75:.2f} test functions/s)"
+        )

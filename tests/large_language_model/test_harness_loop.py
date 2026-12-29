@@ -330,7 +330,7 @@ def test_conversation_serves_the_tools_and_keeps_history(agent, run, fake_pytest
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert fake_pytest == [SUITE]
@@ -363,7 +363,7 @@ def test_plain_answer_with_a_block_is_banked_and_sent_back(agent, run, fake_pyte
         _assistant(content="done"),
         _assistant(content="done"),
     ]
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert conversation.backup == SUITE
@@ -376,11 +376,11 @@ def test_plain_answer_with_a_block_is_banked_and_sent_back(agent, run, fake_pyte
 def test_plain_answer_without_a_block_meets_the_finish_guard(agent, run):
     refusals = llmagent._MAX_EMPTY_SESSION_REFUSALS
     agent.script[:] = [_assistant(content="I will write the tests now.")] * (refusals + 1)
-    content, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert conversation.pytest_runs == 0
-    assert content == "I will write the tests now."
+    assert conversation.last_answer == "I will write the tests now."
     assert agent.turns[1][-1] == {"role": "user", "content": NEVER_SUBMITTED}
     assert len(agent.turns) == refusals + 1
 
@@ -392,7 +392,7 @@ def test_the_guard_keeps_the_model_working_after_a_run(agent, run, fake_pytest):
         _assistant(content="done"),
         _assistant(content="done"),
     ]
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert fake_pytest == [SUITE]
@@ -402,16 +402,16 @@ def test_the_guard_keeps_the_model_working_after_a_run(agent, run, fake_pytest):
 
 def test_failed_turn_ends_the_session(agent, run, fake_pytest):
     agent.script[:] = [None]
-    content, conversation = run()
+    conversation = run()
 
     assert not conversation.ended
-    assert content is None
+    assert not conversation.last_answer
     assert fake_pytest == []
 
 
 def test_turn_bound_ends_the_session(agent, run):
     agent.script[:] = [_assistant(tool_calls=[("read_suite", {})])] * 3
-    _, conversation = run(max_turns=3)
+    conversation = run(max_turns=3)
 
     assert not conversation.ended
     assert len(agent.turns) == 3
@@ -426,7 +426,7 @@ def test_repeated_context_call_is_refused_until_a_submission(agent, run, fake_py
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert fake_pytest == [SUITE]
@@ -439,7 +439,7 @@ def test_repeated_refusals_withdraw_the_context_tools(agent, run):
         _assistant(content="done")
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert agent.turns[2][-1]["content"] == REPEAT_REFUSAL
@@ -460,7 +460,7 @@ def test_a_new_call_resets_the_repeat_counter(agent, run):
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert agent.turns[2][-1]["content"] == REPEAT_REFUSAL
@@ -477,7 +477,7 @@ def test_context_tool_budget_withdraws_the_context_tools(agent, run, monkeypatch
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert agent.turns[2][-1]["content"] == BUDGET_EXHAUSTED
@@ -493,7 +493,7 @@ def test_read_only_model_meets_the_write_first_guard(agent, run):
         _assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 3, 5, 7, 9)
     ] + [_assistant(content="done")]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     refusal = agent.turns[-1][-1]
@@ -507,7 +507,7 @@ def test_probes_spend_the_write_first_budget(agent, run):
         _assistant(tool_calls=[("run_python", {"code": f"print({i})"})]) for i in range(5)
     ] + [_assistant(content="done")]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     refusal = agent.turns[-1][-1]
@@ -525,7 +525,7 @@ def test_writing_lifts_the_write_first_guard(agent, run, fake_pytest):
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert fake_pytest == [SUITE]
@@ -547,7 +547,7 @@ def test_identical_answers_restart_the_conversation(agent, run):
         + _identical_reads() * 2
         + [_assistant(content="never reached")]
     )
-    _, conversation = run()
+    conversation = run()
 
     assert not conversation.ended
     restarts = [
@@ -567,7 +567,7 @@ def test_identical_suite_calls_restart_then_end(agent, run, fake_pytest):
     agent.script[:] = [_assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})])] + [
         submitting
     ] * (2 * llmagent._MAX_IDENTICAL_SUITE_LOOPS)
-    _, conversation = run()
+    conversation = run()
 
     assert not conversation.ended
     assert fake_pytest == [SUITE]
@@ -583,7 +583,7 @@ def test_a_restart_serves_a_seen_call_once_more(agent, run):
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert agent.turns[7][-1]["content"].endswith(NO_TESTS)
@@ -595,7 +595,7 @@ def test_a_model_that_varies_is_never_broken(agent, run):
         _assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 11, 14, 21, 24)
     ] + [_assistant(content="done")]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert len(agent.turns) == 6
@@ -611,7 +611,7 @@ def test_records_trace_the_new_input_and_the_tool_calls(agent, run, fake_pytest,
         _assistant(content="done"),
         _assistant(content="done"),
     ]
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert len(records) == 5
@@ -635,7 +635,7 @@ def test_only_context_calls_count_toward_the_tool_stat(agent, run, fake_pytest):
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, _ = run()
+    run()
 
     assert _value(RuntimeVariable.LLMContextToolCalls) == 1
     assert fake_pytest == [SUITE]
@@ -647,7 +647,7 @@ def test_an_unknown_tool_gets_a_notice(agent, run):
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert agent.turns[1][-1]["content"].startswith("Unknown tool 'frobnicate'")
@@ -659,7 +659,7 @@ def test_a_mis_shaped_call_answers_the_call_shape(agent, run):
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     answer = agent.turns[1][-1]["content"]
@@ -674,7 +674,7 @@ def test_an_output_cut_continues_from_its_partial_text(agent, run, monkeypatch):
         _message(content="def test_a():\n    with pytest.er", finish_reason="length"),
         _assistant(content="done"),
     ]
-    _, conversation = _run_streamed(agent, run)
+    conversation = _run_streamed(agent, run)
 
     assert conversation.ended
     second = agent.turns[1]
@@ -691,7 +691,7 @@ def test_a_cut_off_block_is_offered_through_the_backup(agent, run, monkeypatch):
         _assistant(tool_calls=[("use_backup", {})]),
         _assistant(content="done"),
     ]
-    _, conversation = _run_streamed(agent, run)
+    conversation = _run_streamed(agent, run)
 
     assert conversation.ended
     assert agent.turns[1][-1]["content"] == OUTPUT_LIMIT + BACKUP_KEPT
@@ -710,7 +710,7 @@ def test_output_limit_continuations_are_bounded(agent, run, monkeypatch):
         _message(content="ab", finish_reason="length"),
         _message(content="abc", finish_reason="length"),
     ]
-    _, conversation = _run_streamed(agent, run)
+    conversation = _run_streamed(agent, run)
 
     assert conversation.ended
     notices = sum(
@@ -726,7 +726,7 @@ def test_a_dead_stream_with_text_is_a_cut_off(agent, run, monkeypatch):
         _message(content="def test_a():\n    ret"),
         _assistant(content="done"),
     ]
-    _, conversation = _run_streamed(agent, run, stream_error=True)
+    conversation = _run_streamed(agent, run, stream_error=True)
 
     assert conversation.ended
     assert agent.turns[1][-2]["content"] == "def test_a():\n    ret"
@@ -739,7 +739,7 @@ def test_streamed_turns_send_the_output_cap(agent, run, monkeypatch):
         config.configuration.large_language_model, "harness_max_output_tokens", 8192
     )
     agent.script[:] = [_assistant(content="done")]
-    _, conversation = _run_streamed(agent, run)
+    conversation = _run_streamed(agent, run)
 
     assert conversation.ended
     assert agent.requests[0].max_tokens == 8192
@@ -754,7 +754,7 @@ def test_a_continuation_records_its_parent_call(agent, run, monkeypatch):
     ]
     records = []
     monkeypatch.setattr(llmagent, "write_record", records.append)
-    _, conversation = _run_streamed(agent, run)
+    conversation = _run_streamed(agent, run)
 
     assert conversation.ended
     assert records[0].parent_call_id is None
@@ -820,7 +820,7 @@ def test_a_second_empty_commit_gets_the_escape(agent, run):
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert agent.turns[1][-1]["content"] == NO_BLOCK
@@ -844,7 +844,7 @@ def test_the_edit_tools_nudge_after_three_unrun_edits(agent, run):
         for i in range(llmagent._UNRUN_EDIT_NUDGE)
     ] + [_assistant(content="done")]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert agent.turns[1][-1]["content"] == added.format("test_0", 1)
@@ -861,7 +861,7 @@ def test_edits_left_unrun_are_run_once_at_the_end(agent, run, fake_pytest):
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert conversation.unrun_edits == 0
@@ -892,7 +892,7 @@ def test_a_breaking_edit_at_the_end_keeps_the_better_coverage(agent, run, monkey
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert n == 2
@@ -910,7 +910,7 @@ def test_a_run_at_the_end_of_the_session_still_gets_its_edits_run(agent, run, fa
         _assistant(content="done"),
     ]
     _deadline_past(agent)
-    _, conversation = run()
+    conversation = run()
 
     assert conversation.ended
     assert conversation.pytest_runs == 2

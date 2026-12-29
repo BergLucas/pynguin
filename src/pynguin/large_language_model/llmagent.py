@@ -1412,7 +1412,7 @@ class LLMAgent:  # noqa: PLR0904
         test_cluster: TestCluster,
         *,
         max_turns: int,
-    ) -> tuple[str | None, Conversation]:
+    ) -> Conversation:
         """Generates tests by driving one persistent tool-calling conversation.
 
         Args:
@@ -1424,8 +1424,7 @@ class LLMAgent:  # noqa: PLR0904
             max_turns: The maximum number of assistant turns.
 
         Returns:
-            The last text content of the conversation (None if no turn returned any),
-            and the session's conversation state.
+            The session's conversation state.
         """
         conversation = Conversation(self._search_deadline)
         tools = _build_tools(
@@ -1460,7 +1459,7 @@ class LLMAgent:  # noqa: PLR0904
             if conversation.last_run.get("percent", 0.0) < measured.last_run.get("percent", 0.0):
                 conversation = measured
 
-        return session.content, conversation
+        return conversation
 
     def _sync_usage(self) -> None:
         """Copies the client's cumulative usage into the agent's counters."""

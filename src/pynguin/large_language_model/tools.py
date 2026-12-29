@@ -316,8 +316,8 @@ def _pytest_outcomes(output: str) -> dict[str, str]:
     return outcomes
 
 
-def _test_function_names(source: str) -> list[str]:
-    """The module-level test function names of a suite source, in order.
+def get_test_function_names(source: str) -> list[str]:
+    """Get the module-level test function names of a suite source, in order.
 
     Args:
         source: The suite source code (may be empty or unparseable).
@@ -481,7 +481,7 @@ class Conversation:
         return True
 
 
-def _run_suite(conversation: Conversation) -> str:
+def run_suite(conversation: Conversation) -> str:
     """Runs and measures the conversation's suite with real pytest, from the scored folder.
 
     Args:
@@ -774,7 +774,7 @@ def _pytest_report(conversation: Conversation, python_code: str, run: dict[str, 
         The report for the model: per-test outcome, coverage, failure detail.
     """
     outcomes: dict[str, str] = run["outcomes"]
-    tests = _test_function_names(python_code)
+    tests = get_test_function_names(python_code)
     # parametrize expands test_a into test_a[1], test_a[2], ...: the base
     # name owns its cases, which count as passed only when all of them did.
     case_results: dict[str, set[str]] = {}
@@ -1571,7 +1571,7 @@ class SubmitSuiteTool:
         Returns:
             The per-test and coverage report for the model.
         """
-        return _run_suite(self._conversation)
+        return run_suite(self._conversation)
 
 
 class WriteSuiteTool:
@@ -1634,11 +1634,11 @@ class WriteSuiteTool:
         conversation.suite_source = source
 
         if run:
-            return _run_suite(conversation)
+            return run_suite(conversation)
 
         return (
             f"write_suite: your suite source now holds "
-            f"{len(_test_function_names(source))} test functions. Call "
+            f"{len(get_test_function_names(source))} test functions. Call "
             "submit_suite to run them."
         )
 
@@ -1692,7 +1692,7 @@ class UseBackupTool:
 
         if str(mode).strip().lower() == "overwrite":
             conversation.suite_source = conversation.backup
-            total = len(_test_function_names(conversation.suite_source))
+            total = len(get_test_function_names(conversation.suite_source))
             return (
                 f"use_backup: your suite source is now the banked text "
                 f"({len(conversation.backup.splitlines())} lines, {total} test "
@@ -1701,7 +1701,7 @@ class UseBackupTool:
             )
 
         conversation.suite_source = _join_suite(conversation.suite_source, conversation.backup)
-        total = len(_test_function_names(conversation.suite_source))
+        total = len(get_test_function_names(conversation.suite_source))
 
         return (
             f"use_backup: the banked text is appended to your suite "
@@ -1771,7 +1771,7 @@ class ReadSuiteTool:
 
         end = min(len(lines), start + count - 1)
         numbered = "\n".join(_numbered_lines(lines, start, end))
-        names = ", ".join(_test_function_names(source)) or "(none yet)"
+        names = ", ".join(get_test_function_names(source)) or "(none yet)"
         header = f"Your suite ({len(lines)} lines, tests: {names}):"
 
         if end == len(lines):
@@ -1853,7 +1853,7 @@ class ReplaceTestTool:
 
         if updated is not None:
             conversation.suite_source = updated
-            total = len(_test_function_names(conversation.suite_source))
+            total = len(get_test_function_names(conversation.suite_source))
 
             return (
                 f"replace_test: replaced {name}, your suite has {total} test "
@@ -1874,7 +1874,7 @@ class ReplaceTestTool:
             )
 
         conversation.suite_source = _join_suite(conversation.suite_source, code)
-        total = len(_test_function_names(conversation.suite_source))
+        total = len(get_test_function_names(conversation.suite_source))
 
         return (
             f"replace_test: added {name}, your suite has {total} test "

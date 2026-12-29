@@ -772,8 +772,8 @@ def test_final_block_is_the_suite_only_at_the_answer_end():
 def test_test_function_names_lists_module_level_tests():
     source = "def test_a():\n    pass\n\nclass T:\n    def test_b(self): ...\n\ndef helper(): ..."
 
-    assert tools_module._test_function_names(source) == ["test_a"]
-    assert tools_module._test_function_names("not python (") == []
+    assert tools_module.get_test_function_names(source) == ["test_a"]
+    assert tools_module.get_test_function_names("not python (") == []
 
 
 def test_submit_run_writes_the_suite_and_reports(conversation, fake_pytest, run_dir):

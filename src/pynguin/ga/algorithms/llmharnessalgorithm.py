@@ -29,17 +29,6 @@ if TYPE_CHECKING:
 
     import pynguin.ga.testsuitechromosome as tsc
 
-_SEARCH_INSTRUCTIONS = (
-    "Search instructions:\n"
-    "- Do the work with tool calls, not with prose: describing the tests you"
-    " plan to write does nothing; write them in this turn.\n"
-    "- Run the suite as you go instead of saving tests for the end: the session"
-    " ends at a hard deadline and only submitted tests survive it. A failing"
-    " test costs nothing but the fix.\n"
-    "- Before writing a big suite, check `budget_left` (it also reports your"
-    " generation speed) and size the work to what is still affordable."
-)
-
 
 def search_deadline(stopping_conditions: Iterable[StoppingCondition]) -> float | None:
     """Find the search time deadline from the stopping conditions.
@@ -99,7 +88,6 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         prompt = HarnessPrompt(
             module_name=config.configuration.module_name,
             module_path=get_importable_module_path(),
-            search_instructions=_SEARCH_INSTRUCTIONS,
             session_info=self._session_info(deadline),
             visibility_instructions=get_visibility_instructions(),
         )

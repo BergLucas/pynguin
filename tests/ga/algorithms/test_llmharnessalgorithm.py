@@ -135,7 +135,6 @@ def test_run_conversation_builds_the_prompt_from_the_configuration(algorithm, mo
     assert "budget of 300 seconds" in user
     assert cluster is algorithm.test_cluster
     assert prompt._resource_name == "harness"
-    assert harness_module._SEARCH_INSTRUCTIONS in request.messages[0]["content"]
 
 
 def test_run_conversation_sends_the_configured_turn_bound(algorithm):

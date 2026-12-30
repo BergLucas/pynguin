@@ -241,7 +241,7 @@ def conversation():
 
 @pytest.fixture
 def prompt():
-    harness = HarnessPrompt(module_name="m", module_path="m.py", search_instructions="")
+    harness = HarnessPrompt(module_name="m", module_path="m.py")
 
     assert harness.render_request().max_tokens is None
 

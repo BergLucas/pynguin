@@ -280,6 +280,7 @@ class _MockAgent(LLMAgent):
         self.requests.append(turn_request)
         message = self.script.pop(0)
         usage.finish_reason = getattr(message, "finish_reason", None)
+        usage.input_tokens = getattr(message, "input_tokens", 0)
 
         if self.stream_error and len(self.turns) == 1:
             usage.error = "APITimeoutError('stream died')"
@@ -851,6 +852,146 @@ def test_a_session_that_never_wrote_a_suite_is_seeded_at_its_end(agent, run, fak
     assert fake_pytest == [SEED_SOURCE]
 
 
+def _big(n_tokens, tool_calls=None, content=""):
+    """An answer whose content alone is n_tokens tokens under chars/4."""
+    return _assistant(content=f"{content}{'y' * (n_tokens * 4)}", tool_calls=tool_calls)
+
+
+def context_window(monkeypatch, tokens, buffer=500):
+    """Turns the harness context restart on with a window and a buffer."""
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_context_window", tokens)
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_context_buffer", buffer)
+
+
+def test_a_filled_context_restarts_the_conversation_before_the_next_send(agent, run, monkeypatch):
+    context_window(monkeypatch, 2000)
+    agent.script[:] = [
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        _big(2000, tool_calls=[("read_suite", {})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    conversation = run()
+    assert conversation.ended
+    assert conversation.suite_source == SUITE
+
+    restarted = agent.turns[2]
+    assert restarted[2]["content"].startswith("Your conversation filled its context window")
+    assert "1 test functions is intact" in restarted[2]["content"]
+    assert "none of them has run yet" in restarted[2]["content"]
+    assert len(restarted) == 3
+
+
+def test_a_context_restart_survives_the_suite_and_the_last_run(
+    agent, run, fake_pytest, monkeypatch
+):
+    context_window(monkeypatch, 2000)
+    agent.script[:] = [
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _big(2000, tool_calls=[("read_suite", {})]),
+        _assistant(content="done"),
+        _assistant(content="done"),
+        _assistant(content="done"),
+        _assistant(content="done"),
+    ]
+    conversation = run()
+    assert conversation.ended
+    assert conversation.suite_source == SUITE
+    assert conversation.pytest_runs == 1
+
+    notice = agent.turns[2][2]["content"]
+    assert "covered 42% of the module." in notice
+    assert fake_pytest == [SUITE]
+
+
+def test_a_context_restart_banks_a_cut_off_write(agent, run, monkeypatch):
+    context_window(monkeypatch, 2000)
+    partial = f"{'y' * 8000}\n```python\ndef test_x():\n    pass"
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_suite", {})]),
+        _assistant(content=partial, tool_calls=[("read_suite", {})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    conversation = run()
+
+    assert conversation.ended
+    assert conversation.backup == "def test_x():\n    pass"
+    assert agent.turns[2][2]["content"].endswith(
+        "Your last answer was cut off mid-suite: use_backup takes it in."
+    )
+
+
+def test_a_clean_turn_when_filled_banks_nothing(agent, run, monkeypatch):
+    context_window(monkeypatch, 2000)
+    agent.script[:] = [
+        _assistant(tool_calls=[("read_suite", {})]),
+        _big(2000, tool_calls=[("read_suite", {})]),
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    conversation = run()
+
+    assert conversation.ended
+    assert not conversation.backup
+    assert "use_backup" not in agent.turns[2][2]["content"]
+
+
+def test_the_endpoint_reported_prompt_size_triggers_the_restart(agent, run, monkeypatch):
+    context_window(monkeypatch, 2000)
+    reported = _assistant(tool_calls=[("read_suite", {})])
+    reported.input_tokens = 9000
+    agent.script[:] = [
+        reported,
+        _assistant(content="done"),
+    ]
+    _deadline_past(agent)
+    conversation = run()
+
+    assert conversation.ended
+    assert agent.turns[1][2]["content"].startswith("Your conversation filled its context window")
+
+
+def test_a_context_restart_serves_seen_reads_again(agent, run, monkeypatch):
+    context_window(monkeypatch, 2000)
+    agent.script[:] = [
+        _assistant(tool_calls=[("list_modules", {})]),
+        _big(2000, tool_calls=[("read_suite", {})]),
+        _assistant(tool_calls=[("list_modules", {})]),
+        _assistant(content="done"),
+        _assistant(content="done"),
+        _assistant(content="done"),
+    ]
+    conversation = run()
+    assert conversation.ended
+    assert agent.turns[1][-1]["content"].startswith("# modules analysed for")
+
+    notice = agent.turns[2][2]["content"]
+    assert notice.startswith("Your conversation filled its context window")
+    assert "loop of repeated tool calls" not in notice
+    assert agent.turns[3][-1]["content"].startswith("# modules analysed for")
+
+
+def test_no_window_never_restarts(agent, run):
+    agent.script[:] = [
+        _big(20000, tool_calls=[("read_suite", {})]),
+        _big(20000, tool_calls=[("read_suite", {})]),
+        _assistant(content="done"),
+        _assistant(content="done"),
+        _assistant(content="done"),
+        _assistant(content="done"),
+    ]
+    conversation = run()
+
+    assert conversation.ended
+    assert not any(
+        "context window" in str(message.get("content") or "")
+        for turn in agent.turns
+        for message in turn
+    )
+    assert len(agent.turns[1]) > len(agent.turns[0])
+
+
 def test_an_append_then_submit_session_keeps_the_concatenated_suite(agent, run, fake_pytest):
     added = "def test_add_two():\n    assert 2 == 2\n"
     joined = f"{SUITE}\n{added}"
@@ -890,8 +1031,8 @@ def test_the_finish_guard_judges_the_last_run(conversation):
         "outcomes": {"test_a": "FAILED"},
         "output": "",
     }
-
     assert guards.finish_guard() == FAILED_1
+
     guards.guard_refusals = llmagent._MAX_GUARD_REFUSALS + 5
     assert guards.finish_guard() is None
 
@@ -902,7 +1043,6 @@ def test_the_finish_guard_judges_the_last_run(conversation):
         "output": "",
     }
     guards.guard_refusals = 0
-
     assert guards.finish_guard() == COVERED_62
 
 

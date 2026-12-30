@@ -113,6 +113,8 @@ harness_max_turns = 75
 harness_stream_turns = true
 harness_max_output_tokens = 8192
 harness_output_limit_continuations = 2
+harness_context_window = 0
+harness_context_buffer = 4096
 max_retries = 8
 request_timeout = 30.0
 max_request_time = 300.0
@@ -398,7 +400,8 @@ def expected_txt(tmp_path):
  "context_representation=<ContextRepresentation.SOURCE: 'SOURCE'>, "
  'context_tools_max_calls=None, harness_max_turns=75, '
  'harness_stream_turns=True, harness_max_output_tokens=8192, '
- 'harness_output_limit_continuations=2, max_retries=8, request_timeout=30.0, '
+ 'harness_output_limit_continuations=2, harness_context_window=0, '
+ 'harness_context_buffer=4096, max_retries=8, request_timeout=30.0, '
  "max_request_time=300.0, enable_thinking=False, reasoning_effort='', "
  "temperature=0.0, sampling_seed=False, cache_dir='~/.cache/pynguin/llm', "
  'logos_n_templates=3, logos_placeholder_init=<LogosPlaceholderInit.DEFAULT: '
@@ -583,6 +586,10 @@ False
 False
 --large_language_model.enrich_object_pool
 False
+--large_language_model.harness_context_buffer
+4096
+--large_language_model.harness_context_window
+0
 --large_language_model.harness_max_output_tokens
 8192
 --large_language_model.harness_max_turns

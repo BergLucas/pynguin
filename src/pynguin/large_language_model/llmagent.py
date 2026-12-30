@@ -113,6 +113,7 @@ _MAX_EMPTY_SESSION_REFUSALS = 5
 _MAX_EMPTY_COMMIT_REFUSALS = 2
 _WRITE_FIRST_AFTER_CALLS = 4
 _MAX_STUCK_RESTARTS = 1
+_MAX_CONTEXT_RESTARTS = 2
 _MAX_FAILED_NAMED = 5
 
 _CONTEXT_TOOL_NAMES = frozenset({
@@ -173,6 +174,15 @@ _SEEDED_FRESH_NOTICE = (
     "seeded imports into tests with replace_test(name, code), and run them with "
     "submit_suite."
 )
+
+_CONTEXT_FULL_NOTICE = (
+    "Your conversation filled its context window, so it restarted from a fresh "
+    "context. Nothing is lost: {state} Do not re-read what you already tested: "
+    "resume with read_suite and get_coverage_overview, or submit the suite as it "
+    "stands."
+)
+
+_CONTEXT_BACKUP_NOTICE = " Your last answer was cut off mid-suite: use_backup takes it in."
 
 
 def _seed_import_suite(conversation: Conversation) -> str:
@@ -270,6 +280,8 @@ class _HarnessSession:
         self.cut_offs = 0
         self.continuation_of: str | None = None
         self.restarts = 0
+        self.context_restarts = 0
+        self.current_context_size = 0
         self._reset_guards()
 
     def _reset_guards(self) -> None:
@@ -315,10 +327,120 @@ class _HarnessSession:
         self.messages = [dict(message) for message in self.request.messages]
         self.messages.append({"role": "user", "content": notice})
         self.sent_upto = 0
+        self.current_context_size = 0
         seen = self.seen_context_calls
         self._reset_guards()
         self.seen_context_calls = seen
         self.reservable = set(seen)
+
+        return False
+
+    def _chars_from(self, start: int) -> int:
+        """Counts the characters of the messages from the start index.
+
+        Args:
+            start: The first message to count.
+
+        Returns:
+            The contents', tool-call names' and arguments' total length.
+        """
+        chars = 0
+
+        for message in self.messages[start:]:
+            chars += len(str(message.get("content") or ""))
+
+            for call in message.get("tool_calls") or []:
+                function = call.get("function", {})
+                chars += len(str(function.get("name", "")))
+                chars += len(str(function.get("arguments", "")))
+
+        return chars
+
+    def _context_tokens(self) -> int:
+        """The size of the conversation's context so far, in tokens.
+
+        Returns:
+            What the last send's reported usage adds up to, plus a chars/4
+            estimate of the tool results that arrived after that send and the
+            endpoint has not seen yet; with no usage reported at all (an
+            endpoint that reports none), a chars/4 estimate of every message.
+        """
+        if not self.current_context_size:
+            return self._chars_from(0) // 4
+
+        return self.current_context_size + self._chars_from(self.sent_upto + 1) // 4
+
+    def _context_state_text(self) -> str:
+        """Describes the conversation's live state for the context-full notice.
+
+        Returns:
+            The sentence describing the suite and its last run's coverage.
+        """
+        conversation = self.conversation
+
+        if not conversation.suite_source.strip():
+            return "no suite was written yet."
+
+        tests = get_test_function_names(conversation.suite_source)
+
+        if not conversation.last_run:
+            return (
+                f"your suite of {len(tests)} test functions is intact (read_suite), "
+                "but none of them has run yet."
+            )
+
+        percent = conversation.last_run.get("percent", 0.0)
+
+        return (
+            f"your suite of {len(tests)} test functions is intact (read_suite) and "
+            f"your last run covered {percent:.0f}% of the module."
+        )
+
+    def check_context(self) -> bool:
+        """Judges the conversation's context use before the next send.
+
+        Returns:
+            True when the restart bound is reached and the session ends,
+            False when the conversation keeps going.
+        """
+        window = config.configuration.large_language_model.harness_context_window
+        buffer = config.configuration.large_language_model.harness_context_buffer
+        self.conversation.context_used = self._context_tokens()
+
+        if window <= 0 or not self.sent_upto:
+            return False
+
+        if self.conversation.context_used < window - buffer:
+            return False
+
+        self.context_restarts += 1
+
+        if self.context_restarts > _MAX_CONTEXT_RESTARTS:
+            _logger.warning(
+                "The harness conversation filled its %d-token context window %d times; ending it.",
+                window,
+                self.context_restarts,
+            )
+            return True
+
+        _logger.info(
+            "The harness conversation filled its %d-token context window "
+            "(~%d tokens used); restarting it from a fresh context.",
+            window,
+            self.conversation.context_used,
+        )
+        notice = _CONTEXT_FULL_NOTICE.format(state=self._context_state_text())
+
+        if self.conversation.bank_backup(self.conversation.last_answer):
+            notice += _CONTEXT_BACKUP_NOTICE
+
+        self.messages = [dict(message) for message in self.request.messages]
+        self.messages.append({"role": "user", "content": notice})
+        self.sent_upto = 0
+        self.current_context_size = 0
+        refusals = self.guard_refusals
+        self._reset_guards()
+        self.guard_refusals = refusals
 
         return False
 
@@ -1388,6 +1510,9 @@ class LLMAgent:  # noqa: PLR0904
         Returns:
             True when the conversation is over, False when the next turn goes out.
         """
+        if session.check_context():
+            return True
+
         llm_config = config.configuration.large_language_model
         max_tokens = (
             llm_config.harness_max_output_tokens or None
@@ -1425,6 +1550,11 @@ class LLMAgent:  # noqa: PLR0904
         if message is None:
             self._finish_turn(record, None, usage, started)
             return True
+
+        if usage.input_tokens:
+            session.current_context_size = (
+                usage.input_tokens + usage.output_tokens + usage.reasoning_tokens
+            )
 
         calls = self.serialize_tool_calls(message)
         text = message.content or ""

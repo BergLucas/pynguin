@@ -460,6 +460,7 @@ class Conversation:
         self.unrun_edits = 0
         self.empty_commit_streak = 0
         self.speed: float | None = None
+        self.context_used = 0
         self.ended = False
 
     def bank_backup(self, text: str) -> bool:
@@ -2216,19 +2217,39 @@ class BudgetLeftTool:
         """Reports the seconds left of the budget and the generation speed.
 
         Returns:
-            The seconds left and the speed, or that no time limit is configured.
+            The seconds left and the speed, or that no time limit is configured,
+            plus the conversation's context use when a window is configured.
         """
         deadline = self._conversation.deadline
+        context = self._context_text()
+        speed = self._speed_text()
 
         if deadline is None:
-            return f"budget_left: this session has no wall-clock limit; {self._speed_text()}."
+            return f"budget_left: this session has no wall-clock limit; {speed}; {context}"
 
         left = deadline - time.monotonic()
 
         if left <= 0:
             return "budget_left: the budget is used up; submit anything left."
 
-        return f"budget_left: {left:.0f} of the budget's seconds are left; {self._speed_text()}."
+        seconds = f"{left:.0f} of the budget's seconds are left"
+
+        return f"budget_left: {seconds}; {speed}; {context}"
+
+    def _context_text(self) -> str:
+        """The conversation's context use as prose.
+
+        Returns:
+            The used/available tokens, or that no context limit is set.
+        """
+        window = config.configuration.large_language_model.harness_context_window
+
+        if window <= 0:
+            return "the conversation has no context limit"
+
+        used = self._conversation.context_used
+
+        return f"the conversation has used ~{used} of its {window}-token context window"
 
     def _speed_text(self) -> str:
         """The conversation's output-token rate as prose.

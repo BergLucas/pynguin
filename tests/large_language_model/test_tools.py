@@ -987,7 +987,7 @@ ran"""
 def test_budget_left_reports_the_budget_and_speed():
     unknown = (
         "budget_left: this session has no wall-clock limit; speed unknown (no"
-        " completed LLM call yet)."
+        " completed LLM call yet); the conversation has no context limit"
     )
     state = tools_module.Conversation()
     budget = BudgetLeftTool(state)
@@ -997,7 +997,7 @@ def test_budget_left_reports_the_budget_and_speed():
     assert budget() == (
         "budget_left: this session has no wall-clock limit; speed 150 output"
         " tokens/s so far (~50-100 tokens per test function, so about 2.00 test"
-        " functions/s)."
+        " functions/s); the conversation has no context limit"
     )
 
     state.deadline = time.monotonic() - 1
@@ -1007,5 +1007,13 @@ def test_budget_left_reports_the_budget_and_speed():
     state.deadline = time.monotonic() + 100.4
     assert budget() == (
         "budget_left: 100 of the budget's seconds are left; speed unknown (no"
-        " completed LLM call yet)."
+        " completed LLM call yet); the conversation has no context limit"
     )
+
+
+def test_budget_left_reports_the_context_use(conversation, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_context_window", 65536)
+    budget = BudgetLeftTool(conversation)
+    conversation.context_used = 40000
+
+    assert budget().endswith("the conversation has used ~40000 of its 65536-token context window")

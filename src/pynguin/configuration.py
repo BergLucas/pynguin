@@ -1413,6 +1413,17 @@ class LLMConfiguration:
     model that cannot finish inside ``harness_output_limit_continuations`` continuations
     will not finish at all."""
 
+    harness_context_window: int = 0
+    """The context window (in tokens) the harness conversation is served with.
+    ``0`` (default) leaves the conversation's history unbounded; with a window
+    set, the harness restarts the conversation from a fresh context once its
+    prompt estimate passes ``harness_context_window - harness_context_buffer``."""
+
+    harness_context_buffer: int = 4096
+    """The tokens kept free below ``harness_context_window``: a turn already
+    streaming may finish inside the buffer, the restart firing when its tool
+    results are in but before they go back to the model."""
+
     max_retries: int = 8
     """The maximum number of retries for LLM requests."""
 

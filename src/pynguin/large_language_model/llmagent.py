@@ -128,10 +128,10 @@ _CONTEXT_TOOL_NAMES = frozenset({
 _SUITE_TOOLS = frozenset({"write_suite", "submit_suite", "replace_test", "edit", "use_backup"})
 
 _EMPTY_COMMIT_ESCAPE = (
-    "You have now tried this twice without writing the block. Do it "
-    "differently: add the tests one function at a time with "
-    "replace_test(name=..., code=...), which takes the function source as an "
-    "argument, no code block needed, then call submit_suite."
+    "You have now tried this twice with nothing to commit. Do it "
+    "differently: call write_suite again with a few tests in its code "
+    "argument, then call submit_suite. If you only have one test, add it with "
+    "replace_test(name=..., code=...) instead."
 )
 
 _FRESH_CONTEXT_NOTICE = (

@@ -111,17 +111,18 @@ COVERED_62 = (
 )
 
 NO_BLOCK = (
-    "write_suite: nothing to commit: your message held no ```python block. Put "
-    "the FULL suite source (imports and every test_ function) in one ```python "
-    "block at the END of THIS message and call write_suite again. A message "
-    "that only announces the tests commits nothing."
+    "write_suite: nothing to commit: no code argument and no ```python block in "
+    "your message. Put the FULL suite source (imports and every test_ function) "
+    "in this call's code argument (or in one ```python block at the END of THIS "
+    "message) and call write_suite again. A message that only announces the "
+    "tests commits nothing."
 )
 
 ESCAPE = (
-    " You have now tried this twice without writing the block. Do it "
-    "differently: add the tests one function at a time with "
-    "replace_test(name=..., code=...), which takes the function source as an "
-    "argument, no code block needed, then call submit_suite."
+    " You have now tried this twice with nothing to commit. Do it "
+    "differently: call write_suite again with a few tests enough in its code "
+    "argument, then call submit_suite. If you only have one test, add it with "
+    "replace_test(name=..., code=...) instead."
 )
 
 NUDGE = (
@@ -424,7 +425,7 @@ def test_the_empty_session_refusal_seeds_and_shows_the_starter(agent, run, fake_
 
 def test_the_guard_keeps_the_model_working_after_a_run(agent, run, fake_pytest):
     agent.script[:] = [
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
         _assistant(content="done"),
         _assistant(content="done"),
         _assistant(content="done"),
@@ -459,7 +460,7 @@ def test_repeated_context_call_is_refused_until_a_submission(agent, run, fake_py
     agent.script[:] = [
         _assistant(tool_calls=[("list_modules", {})]),
         _assistant(tool_calls=[("list_modules", {})]),
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
         _assistant(tool_calls=[("list_modules", {})]),
         _assistant(content="done"),
     ]
@@ -575,7 +576,7 @@ def test_writing_lifts_the_write_first_guard(agent, run, fake_pytest):
     agent.script[:] = [
         _assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 3, 5, 7)
     ] + [
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
         _assistant(tool_calls=[("read_module", {"offset": 9})]),
         _assistant(content="done"),
     ]
@@ -661,7 +662,7 @@ def test_records_trace_the_new_input_and_the_tool_calls(agent, run, fake_pytest,
     monkeypatch.setattr(llmagent, "write_record", records.append)
     agent.script[:] = [
         _assistant(tool_calls=[("list_modules", {})]),
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
         _assistant(content="done"),
         _assistant(content="done"),
         _assistant(content="done"),
@@ -676,7 +677,7 @@ def test_records_trace_the_new_input_and_the_tool_calls(agent, run, fake_pytest,
     assert records[0].tool_calls[0]["result_chars"] == len(agent.turns[1][-1]["content"])
     assert "result" not in records[0].tool_calls[0]
     assert [message["role"] for message in records[1].prompt] == ["tool"]
-    assert [call["name"] for call in records[1].tool_calls] == ["write_suite"]
+    assert [call["name"] for call in records[1].tool_calls] == ["write_suite", "submit_suite"]
     assert records[2].tool_calls is None
     assert [message["role"] for message in records[3].prompt] == ["user"]
     assert records[3].prompt[0]["content"] == COVERED_42
@@ -686,7 +687,7 @@ def test_records_trace_the_new_input_and_the_tool_calls(agent, run, fake_pytest,
 def test_only_context_calls_count_toward_the_tool_stat(agent, run, fake_pytest):
     agent.script[:] = [
         _assistant(tool_calls=[("list_modules", {})]),
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
         _assistant(content="done"),
     ]
     _deadline_past(agent)
@@ -904,7 +905,7 @@ def test_a_context_restart_survives_the_suite_and_the_last_run(
 ):
     context_window(monkeypatch, 2000)
     agent.script[:] = [
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {"run": True})]),
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
         _big(2000, tool_calls=[("read_suite", {})]),
         _assistant(content="done"),
         _assistant(content="done"),
@@ -1016,7 +1017,7 @@ def test_an_append_then_submit_session_keeps_the_concatenated_suite(agent, run, 
         _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
         _assistant(
             content=f"```python\n{added}```",
-            tool_calls=[("write_suite", {"mode": "append", "run": True})],
+            tool_calls=[("write_suite", {"mode": "append"}), ("submit_suite", {})],
         ),
         _assistant(content="done"),
         _assistant(content="done"),

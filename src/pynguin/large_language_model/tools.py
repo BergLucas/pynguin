@@ -1580,31 +1580,32 @@ class WriteSuiteTool:
 
     schema = _tool(
         "write_suite",
-        "Commit the test suite you wrote in your message: end this message "
-        "with one ```python block and call write_suite. With mode='overwrite' "
-        "(the default) the block holds the WHOLE suite (the imports and every "
+        "Commit a test suite: pass its source as the `code` argument, or end "
+        "this message with one ```python block and call write_suite (the "
+        "block is safer: the output limit can cut an argument off, it cannot "
+        "cut a message you partially written). With mode='overwrite' (the "
+        "default) the source holds the WHOLE suite (the imports and every "
         "test_ function) and replaces your suite with it; with mode='append' "
-        "the block holds ONLY the new tests and they are added to your suite, "
+        "it holds ONLY the new tests and they are added to your suite, "
         "cheaper than re-sending it whole. Prefer replace_test or edit to "
         "change one test of an existing suite. The source is stored, not run: "
-        "call submit_suite to measure it, or pass run=true to write and run "
-        "in one call.",
+        "chain a submit_suite call after this one to write and run in one "
+        "message.",
         {
-            "run": {
-                "type": "boolean",
+            "code": {
+                "type": "string",
                 "description": (
-                    "True runs the suite right away (like submit_suite) and "
-                    "answers with its coverage report. The default false "
-                    "only stores it."
+                    "The suite source as plain code. Without it, the last "
+                    "```python block of your message is committed instead."
                 ),
             },
             "mode": {
                 "type": "string",
                 "enum": ["overwrite", "append"],
                 "description": (
-                    "overwrite replaces the suite with the block (the "
-                    "default), append adds the block's new tests to the end "
-                    "of the existing suite. Default overwrite."
+                    "overwrite replaces the suite (the default), append adds "
+                    "the source's new tests to the end of the existing "
+                    "suite. Default overwrite."
                 ),
             },
         },
@@ -1619,29 +1620,31 @@ class WriteSuiteTool:
         """
         self._conversation = conversation
 
-    def __call__(self, *, run: bool = False, mode: str = "overwrite") -> str:
-        """Commits the last code block of the model's current answer.
+    def __call__(self, *, code: str = "", mode: str = "overwrite") -> str:
+        """Commits the suite the ``code`` argument carries, else the last block.
 
         Args:
-            run: True runs the suite right away and reports its coverage.
-            mode: ``overwrite`` replaces the suite with the block (the
-                default), ``append`` joins the block's new tests to the end
-                of the existing suite.
+            code: The suite source as plain code or, when empty, the last
+                ```python block of the model's current answer is committed.
+            mode: ``overwrite`` replaces the suite with the source (the
+                default), ``append`` joins its new tests to the end of the
+                existing suite.
 
         Returns:
-            The result message for the model, the submit report when ``run``.
+            The result message for the model.
         """
         conversation = self._conversation
-        source = _final_block(conversation.last_answer) or ""
+        source = code if code.strip() else (_final_block(conversation.last_answer) or "")
 
         if not source.strip():
             conversation.empty_commit_streak += 1
 
             return (
-                "write_suite: nothing to commit: your message held no "
-                "```python block. Put the FULL suite source (imports and "
-                "every test_ function) in one ```python block at the END of "
-                "THIS message and call write_suite again. A message that only "
+                "write_suite: nothing to commit: no code argument and no "
+                "```python block in your message. Put the FULL suite source "
+                "(imports and every test_ function) in this call's code "
+                "argument (or in one ```python block at the END of THIS "
+                "message) and call write_suite again. A message that only "
                 "announces the tests commits nothing."
             )
 
@@ -1651,9 +1654,6 @@ class WriteSuiteTool:
             conversation.suite_source = _join_suite(conversation.suite_source, source)
         else:
             conversation.suite_source = source
-
-        if run:
-            return run_suite(conversation)
 
         return (
             f"write_suite: your suite source now holds "

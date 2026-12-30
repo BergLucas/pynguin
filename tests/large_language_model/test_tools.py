@@ -75,10 +75,11 @@ WRITE_STORED = (
 )
 
 NO_BLOCK = (
-    "write_suite: nothing to commit: your message held no ```python block. Put the "
-    "FULL suite source (imports and every test_ function) in one ```python block at "
-    "the END of THIS message and call write_suite again. A message that only "
-    "announces the tests commits nothing."
+    "write_suite: nothing to commit: no code argument and no ```python block in "
+    "your message. Put the FULL suite source (imports and every test_ function) "
+    "in this call's code argument (or in one ```python block at the END of THIS "
+    "message) and call write_suite again. A message that only announces the "
+    "tests commits nothing."
 )
 
 SUITE_EMPTY = (
@@ -528,27 +529,6 @@ def test_write_suite_without_a_block_is_refused(conversation):
     assert write() == NO_BLOCK
 
 
-def test_write_suite_with_run_returns_the_submit_report(conversation, fake_pytest, run_dir):  # noqa: ARG001
-    calls, outcome = fake_pytest
-    outcome["run"] = {
-        "exit": 0,
-        "percent": 42.0,
-        "outcomes": {"test_a": "PASSED"},
-        "output": "",
-    }
-    conversation.last_answer = "```python\ndef test_a():\n    pass\n```"
-
-    report = WriteSuiteTool(conversation)(run=True)
-
-    expected = """pytest ran your suite: 1 test functions, 1 passed, 0 failed (exit 0). Module coverage 42%.
-Per test:
-PASSED test_a"""
-
-    assert report == expected
-    assert conversation.pytest_runs == 1
-    assert calls == ["def test_a():\n    pass\n"]
-
-
 def test_write_suite_append_joins_the_block_after_the_suite(conversation):
     conversation.suite_source = "import pytest\n\n\ndef test_a():\n    pass\n"
     conversation.last_answer = "```python\ndef test_b():\n    assert 2\n```"
@@ -568,28 +548,44 @@ def test_write_suite_append_on_an_empty_suite_stores_the_block(conversation):
     assert conversation.suite_source == "import pytest\n\n\ndef test_a():\n    pass\n"
 
 
+def test_write_suite_commits_the_code_argument(conversation):
+    conversation.last_answer = "Here are the tests:"
+
+    assert WriteSuiteTool(conversation)(code="def test_a():\n    assert 1\n") == WRITE_STORED
+    assert conversation.suite_source == "def test_a():\n    assert 1\n"
+
+
+def test_write_suite_prefers_the_code_over_the_block(conversation):
+    conversation.last_answer = "```python\ndef test_from_block():\n    pass\n```"
+
+    assert WriteSuiteTool(conversation)(code="def test_from_code():\n    pass\n") == WRITE_STORED
+    assert conversation.suite_source == "def test_from_code():\n    pass\n"
+
+
+def test_write_suite_appends_the_code_argument(conversation):
+    conversation.suite_source = "import pytest\n\n\ndef test_a():\n    pass\n"
+
+    assert WriteSuiteTool(conversation)(code="def test_b():\n    pass\n", mode="append") == (
+        "write_suite: your suite source now holds 2 test functions. Call submit_suite to run them."
+    )
+    assert conversation.suite_source == (
+        "import pytest\n\n\ndef test_a():\n    pass\n\ndef test_b():\n    pass\n"
+    )
+
+
+def test_write_suite_with_a_blank_code_falls_back_to_the_block(conversation):
+    conversation.last_answer = "```python\ndef test_a():\n    pass\n```"
+
+    assert WriteSuiteTool(conversation)(code="   ") == WRITE_STORED
+    assert conversation.suite_source == "def test_a():\n    pass\n"
+
+
 def test_write_suite_append_without_a_block_is_refused(conversation):
     conversation.suite_source = "def test_a():\n    pass\n"
     conversation.last_answer = "I will add the tests now."
 
     assert WriteSuiteTool(conversation)(mode="append") == NO_BLOCK
     assert conversation.suite_source == "def test_a():\n    pass\n"
-
-
-def test_write_suite_append_with_run_runs_the_joined_suite(conversation, fake_pytest, run_dir):  # noqa: ARG001
-    calls, outcome = fake_pytest
-    outcome["run"] = {
-        "exit": 0,
-        "percent": 42.0,
-        "outcomes": {"test_a": "PASSED", "test_b": "PASSED"},
-        "output": "",
-    }
-    conversation.suite_source = "def test_a():\n    pass\n"
-    conversation.last_answer = "```python\ndef test_b():\n    pass\n```"
-
-    WriteSuiteTool(conversation)(run=True, mode="append")
-
-    assert calls == ["def test_a():\n    pass\n\ndef test_b():\n    pass\n"]
 
 
 def test_read_suite_shows_numbered_source(conversation):

@@ -164,6 +164,37 @@ _PLAIN_BLOCK_NOTICE = (
     "as a write_suite call, then run it with submit_suite."
 )
 
+_SEEDED_FRESH_NOTICE = (
+    "Your previous session on this module ended in a loop of repeated tool calls "
+    "and wrote no suite, so the harness opened a fresh conversation and seeded its "
+    "suite with the starter imports (pytest and the module under test): they ran "
+    "and cover {percent:.0f}% of the module. Do not repeat the calls that looped: "
+    "get_coverage_overview and budget_left tell you where you stand, grow the "
+    "seeded imports into tests with replace_test(name, code), and run them with "
+    "submit_suite."
+)
+
+
+def _seed_import_suite(conversation: Conversation) -> str:
+    """Seeds the starter imports into an empty suite and measures them.
+
+    Args:
+        conversation: The conversation whose empty suite receives the seed.
+
+    Returns:
+        The run report of the seeded imports.
+    """
+    _logger.info(
+        "The harness conversation holds no suite; seeding the starter imports for %s.",
+        config.configuration.module_name,
+    )
+    conversation.suite_source = f"""import pytest
+
+import {config.configuration.module_name}
+"""
+
+    return run_suite(conversation)
+
 
 def _build_tools(
     module_name: str,
@@ -273,8 +304,16 @@ class _HarnessSession:
             "The harness conversation is stuck on identical tool calls; "
             "restarting it from a fresh context."
         )
+        notice = _FRESH_CONTEXT_NOTICE
+
+        if not self.conversation.suite_source.strip():
+            _seed_import_suite(self.conversation)
+            notice = _SEEDED_FRESH_NOTICE.format(
+                percent=self.conversation.last_run.get("percent", 0.0)
+            )
+
         self.messages = [dict(message) for message in self.request.messages]
-        self.messages.append({"role": "user", "content": _FRESH_CONTEXT_NOTICE})
+        self.messages.append({"role": "user", "content": notice})
         self.sent_upto = 0
         seen = self.seen_context_calls
         self._reset_guards()
@@ -458,6 +497,18 @@ class _HarnessSession:
                     "a cut-off answer: call use_backup to take it into your "
                     "suite, fix its cut-off end with replace_test and run it "
                     "with submit_suite now."
+                )
+
+            if not conversation.suite_source.strip():
+                _seed_import_suite(conversation)
+
+                return (
+                    "Your answer ended a run that had written and measured nothing, so "
+                    "the harness seeded its starter imports (pytest and the module under "
+                    "test) and ran them: the module coverage is "
+                    f"{conversation.last_run.get('percent', 0):.0f}%. Another plain answer "
+                    "ends the run on them: grow them into a suite with replace_test("
+                    "name, code) and run it with submit_suite."
                 )
 
             return (
@@ -1458,6 +1509,10 @@ class LLMAgent:  # noqa: PLR0904
 
             if conversation.last_run.get("percent", 0.0) < measured.last_run.get("percent", 0.0):
                 conversation = measured
+
+        if not conversation.suite_source.strip():
+            _logger.info("The harness session left no suite; seeding the starter imports.")
+            _seed_import_suite(conversation)
 
         return conversation
 

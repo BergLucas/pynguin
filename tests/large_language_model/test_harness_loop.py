@@ -76,6 +76,25 @@ BANKED = (
     "it with submit_suite now."
 )
 
+SEEDED_STARTER_42 = (
+    "Your answer ended a run that had written and measured nothing, so the harness "
+    "seeded its starter imports (pytest and the module under test) and ran them: the "
+    "module coverage is 42%. Another plain answer ends the run on them: grow them "
+    "into a suite with replace_test(name, code) and run it with submit_suite."
+)
+
+SEEDED_FRESH_42 = (
+    "Your previous session on this module ended in a loop of repeated tool calls "
+    "and wrote no suite, so the harness opened a fresh conversation and seeded its "
+    "suite with the starter imports (pytest and the module under test): they ran "
+    "and cover 42% of the module. Do not repeat the calls that looped: "
+    "get_coverage_overview and budget_left tell you where you stand, grow the "
+    "seeded imports into tests with replace_test(name, code), and run them with "
+    "submit_suite."
+)
+
+SEED_SOURCE = f"import pytest\n\nimport {SUT}\n"
+
 FAILED_1 = (
     "1 of your tests failed in the last pytest run (test_a). Fix them with "
     "replace_test(name, code) and submit_suite again. If a test asserts "
@@ -373,16 +392,33 @@ def test_plain_answer_with_a_block_is_banked_and_sent_back(agent, run, fake_pyte
     assert agent.turns[3][-1]["content"] == SUITE_RUN_REPORT
 
 
-def test_plain_answer_without_a_block_meets_the_finish_guard(agent, run):
+def test_plain_answers_end_in_a_seeded_starter_import(agent, run, fake_pytest):
     refusals = llmagent._MAX_EMPTY_SESSION_REFUSALS
     agent.script[:] = [_assistant(content="I will write the tests now.")] * (refusals + 1)
+    _deadline_past(agent)
     conversation = run()
 
     assert conversation.ended
-    assert conversation.pytest_runs == 0
+    assert conversation.pytest_runs == 1
     assert conversation.last_answer == "I will write the tests now."
-    assert agent.turns[1][-1] == {"role": "user", "content": NEVER_SUBMITTED}
-    assert len(agent.turns) == refusals + 1
+    assert conversation.suite_source == SEED_SOURCE
+    assert fake_pytest == [SEED_SOURCE]
+    assert len(agent.turns) == 1
+
+
+def test_the_empty_session_refusal_seeds_and_shows_the_starter(agent, run, fake_pytest):
+    agent.script[:] = [
+        _assistant(content="I will write the tests now."),
+        _assistant(content="done"),
+        _assistant(content="done"),
+    ]
+    conversation = run()
+
+    assert conversation.ended
+    assert conversation.suite_source == SEED_SOURCE
+    assert fake_pytest == [SEED_SOURCE]
+    assert agent.turns[1][-1] == {"role": "user", "content": SEEDED_STARTER_42}
+    assert len(agent.turns) == 3
 
 
 def test_the_guard_keeps_the_model_working_after_a_run(agent, run, fake_pytest):
@@ -406,7 +442,8 @@ def test_failed_turn_ends_the_session(agent, run, fake_pytest):
 
     assert not conversation.ended
     assert not conversation.last_answer
-    assert fake_pytest == []
+    assert conversation.suite_source == SEED_SOURCE
+    assert fake_pytest == [SEED_SOURCE]
 
 
 def test_turn_bound_ends_the_session(agent, run):
@@ -767,13 +804,51 @@ def guards_for(conversation):
     return llmagent._HarnessSession(_request(), None, conversation, {}, stream_turns=False)
 
 
-def test_the_finish_guard_refuses_to_end_an_unmeasured_session(conversation):
+def test_the_finish_guard_seeds_an_empty_session(
+    conversation,
+    fake_pytest,
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(config.configuration, "module_name", SUT)
+    monkeypatch.setattr(config.configuration.test_case_output, "output_path", str(tmp_path))
     guards = guards_for(conversation)
 
-    for _ in range(llmagent._MAX_EMPTY_SESSION_REFUSALS):
-        assert guards.finish_guard() == NEVER_SUBMITTED
+    assert guards.finish_guard() == SEEDED_STARTER_42
+    assert guards.finish_guard() == COVERED_42
+    assert fake_pytest == [SEED_SOURCE]
+    assert conversation.pytest_runs == 1
 
-    assert guards.finish_guard() is None
+
+def test_the_guard_never_seeds_over_an_existing_suite(agent, run, fake_pytest):
+    refusals = llmagent._MAX_EMPTY_SESSION_REFUSALS
+    agent.script[:] = [_assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})])] + [
+        _assistant(content="done")
+    ] * (refusals + 1)
+    conversation = run()
+
+    assert conversation.ended
+    assert conversation.suite_source == SUITE
+    assert fake_pytest == [SUITE]
+    assert agent.turns[2][-1] == {"role": "user", "content": NEVER_SUBMITTED}
+
+
+def test_a_stuck_restart_seeds_the_empty_session(agent, run, fake_pytest):
+    agent.script[:] = _identical_reads() * 3
+    conversation = run()
+
+    assert conversation.suite_source == SEED_SOURCE
+    assert fake_pytest == [SEED_SOURCE]
+    assert any(turn[-1]["content"] == SEEDED_FRESH_42 for turn in agent.turns)
+
+
+def test_a_session_that_never_wrote_a_suite_is_seeded_at_its_end(agent, run, fake_pytest):
+    agent.script[:] = [_assistant(tool_calls=[("read_suite", {})])] * 3
+    conversation = run(max_turns=3)
+
+    assert not conversation.ended
+    assert conversation.suite_source == SEED_SOURCE
+    assert fake_pytest == [SEED_SOURCE]
 
 
 def test_a_banked_backup_is_offered_by_the_empty_session_guard(conversation):

@@ -510,7 +510,9 @@ class _HarnessSession:
 
         seen = len(self.seen_context_calls)
 
-        if seen >= _WRITE_FIRST_AFTER_CALLS and not self.conversation.suite_source.strip():
+        if seen >= _WRITE_FIRST_AFTER_CALLS and not get_test_function_names(
+            self.conversation.suite_source
+        ):
             return (
                 f"You spent {seen} reads and probes and your suite"
                 " still has no test. Write one now: end your next message with"

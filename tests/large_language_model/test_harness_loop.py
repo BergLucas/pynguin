@@ -540,6 +540,23 @@ def test_read_only_model_meets_the_write_first_guard(agent, run):
     assert refusal["content"] == WRITE_FIRST
 
 
+def test_a_suite_without_tests_still_meets_the_write_first_guard(agent, run):
+    imports = f"import pytest\n\nimport {SUT}\n"
+    agent.script[:] = (
+        [_assistant(content=f"```python\n{imports}```", tool_calls=[("write_suite", {})])]
+        + [_assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 3, 5, 7, 9)]
+        + [_assistant(content="done")]
+    )
+    _deadline_past(agent)
+    conversation = run()
+
+    assert conversation.ended
+    refusal = agent.turns[-1][-1]
+
+    assert refusal["role"] == "tool"
+    assert refusal["content"] == WRITE_FIRST
+
+
 def test_probes_spend_the_write_first_budget(agent, run):
     agent.script[:] = [
         _assistant(tool_calls=[("run_python", {"code": f"print({i})"})]) for i in range(5)

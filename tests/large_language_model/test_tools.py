@@ -549,6 +549,49 @@ PASSED test_a"""
     assert calls == ["def test_a():\n    pass\n"]
 
 
+def test_write_suite_append_joins_the_block_after_the_suite(conversation):
+    conversation.suite_source = "import pytest\n\n\ndef test_a():\n    pass\n"
+    conversation.last_answer = "```python\ndef test_b():\n    assert 2\n```"
+
+    assert WriteSuiteTool(conversation)(mode="append") == (
+        "write_suite: your suite source now holds 2 test functions. Call submit_suite to run them."
+    )
+    assert conversation.suite_source == (
+        "import pytest\n\n\ndef test_a():\n    pass\n\ndef test_b():\n    assert 2\n"
+    )
+
+
+def test_write_suite_append_on_an_empty_suite_stores_the_block(conversation):
+    conversation.last_answer = "```python\nimport pytest\n\n\ndef test_a():\n    pass\n```"
+
+    assert WriteSuiteTool(conversation)(mode="append") == WRITE_STORED
+    assert conversation.suite_source == "import pytest\n\n\ndef test_a():\n    pass\n"
+
+
+def test_write_suite_append_without_a_block_is_refused(conversation):
+    conversation.suite_source = "def test_a():\n    pass\n"
+    conversation.last_answer = "I will add the tests now."
+
+    assert WriteSuiteTool(conversation)(mode="append") == NO_BLOCK
+    assert conversation.suite_source == "def test_a():\n    pass\n"
+
+
+def test_write_suite_append_with_run_runs_the_joined_suite(conversation, fake_pytest, run_dir):  # noqa: ARG001
+    calls, outcome = fake_pytest
+    outcome["run"] = {
+        "exit": 0,
+        "percent": 42.0,
+        "outcomes": {"test_a": "PASSED", "test_b": "PASSED"},
+        "output": "",
+    }
+    conversation.suite_source = "def test_a():\n    pass\n"
+    conversation.last_answer = "```python\ndef test_b():\n    pass\n```"
+
+    WriteSuiteTool(conversation)(run=True, mode="append")
+
+    assert calls == ["def test_a():\n    pass\n\ndef test_b():\n    pass\n"]
+
+
 def test_read_suite_shows_numbered_source(conversation):
     conversation.suite_source = "def test_a():\n    pass\n"
 

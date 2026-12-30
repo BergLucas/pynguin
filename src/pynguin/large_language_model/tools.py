@@ -1580,12 +1580,14 @@ class WriteSuiteTool:
     schema = _tool(
         "write_suite",
         "Commit the test suite you wrote in your message: end this message "
-        "with one ```python block holding the whole suite (the imports and "
-        "every test_ function) and call write_suite with no arguments. This "
-        "overwrites your suite with that block (prefer replace_test or edit "
-        "to change one test of an existing suite). The source is stored, not "
-        "run: call submit_suite to measure it, or pass run=true to write and "
-        "run in one call.",
+        "with one ```python block and call write_suite. With mode='overwrite' "
+        "(the default) the block holds the WHOLE suite (the imports and every "
+        "test_ function) and replaces your suite with it; with mode='append' "
+        "the block holds ONLY the new tests and they are added to your suite, "
+        "cheaper than re-sending it whole. Prefer replace_test or edit to "
+        "change one test of an existing suite. The source is stored, not run: "
+        "call submit_suite to measure it, or pass run=true to write and run "
+        "in one call.",
         {
             "run": {
                 "type": "boolean",
@@ -1594,7 +1596,16 @@ class WriteSuiteTool:
                     "answers with its coverage report. The default false "
                     "only stores it."
                 ),
-            }
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["overwrite", "append"],
+                "description": (
+                    "overwrite replaces the suite with the block (the "
+                    "default), append adds the block's new tests to the end "
+                    "of the existing suite. Default overwrite."
+                ),
+            },
         },
         [],
     )
@@ -1607,11 +1618,14 @@ class WriteSuiteTool:
         """
         self._conversation = conversation
 
-    def __call__(self, *, run: bool = False) -> str:
+    def __call__(self, *, run: bool = False, mode: str = "overwrite") -> str:
         """Commits the last code block of the model's current answer.
 
         Args:
             run: True runs the suite right away and reports its coverage.
+            mode: ``overwrite`` replaces the suite with the block (the
+                default), ``append`` joins the block's new tests to the end
+                of the existing suite.
 
         Returns:
             The result message for the model, the submit report when ``run``.
@@ -1631,15 +1645,19 @@ class WriteSuiteTool:
             )
 
         conversation.empty_commit_streak = 0
-        conversation.suite_source = source
+
+        if str(mode).strip().lower() == "append":
+            conversation.suite_source = _join_suite(conversation.suite_source, source)
+        else:
+            conversation.suite_source = source
 
         if run:
             return run_suite(conversation)
 
         return (
             f"write_suite: your suite source now holds "
-            f"{len(get_test_function_names(source))} test functions. Call "
-            "submit_suite to run them."
+            f"{len(get_test_function_names(conversation.suite_source))} test "
+            "functions. Call submit_suite to run them."
         )
 
 

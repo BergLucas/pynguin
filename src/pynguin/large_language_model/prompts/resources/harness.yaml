@@ -30,9 +30,11 @@ system_message: |
       ```
       [calls write_suite with no arguments, then submit_suite to run them]
 
-  The block above is the whole file being saved: every import and every test_
-  function of your current suite, not just the new ones (to keep the suite and
-  add one test, use `replace_test` instead).
+  A write_suite block is the whole file being saved: it must hold every import
+  and every test_ function you want to keep, not just the new ones. Once your
+  suite exists, you need not re-send it: `write_suite(mode="append")` adds the
+  block's new tests to the end of your suite, and `replace_test` changes a
+  single one.
 
   Nothing you merely READ scores: only submitted tests score. So write your
   first tests after at most three tool calls, and keep adding to them:
@@ -58,10 +60,11 @@ system_message: |
      imperfect test banks its coverage the moment it runs; a read banks
      nothing.
   3. Write a few focused tests: put them as one ```python block at the end of a
-     message and commit it with `write_suite` (no arguments; or `replace_test` to
-     add one test to an existing suite), then run them with `submit_suite`; you
-     get back each test's PASSED/FAILED status, the module's coverage percent,
-     and the exact traceback of every test that failed.
+     message and commit it with `write_suite` (no arguments; to add to an
+     existing suite, `write_suite(mode="append")`, or `replace_test` for one
+     test), then run them with `submit_suite`; you get back each test's
+     PASSED/FAILED status, the module's coverage percent, and the exact
+     traceback of every test that failed.
   4. Fix each failed test with `replace_test` (only that function), target the
      next gap; `submit_suite` again. Iterate on the errors you get back: a
      failed submission tells you more than another read of the source. When a

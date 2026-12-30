@@ -851,6 +851,30 @@ def test_a_session_that_never_wrote_a_suite_is_seeded_at_its_end(agent, run, fak
     assert fake_pytest == [SEED_SOURCE]
 
 
+def test_an_append_then_submit_session_keeps_the_concatenated_suite(agent, run, fake_pytest):
+    added = "def test_add_two():\n    assert 2 == 2\n"
+    joined = f"{SUITE}\n{added}"
+    agent.script[:] = [
+        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        _assistant(
+            content=f"```python\n{added}```",
+            tool_calls=[("write_suite", {"mode": "append", "run": True})],
+        ),
+        _assistant(content="done"),
+        _assistant(content="done"),
+        _assistant(content="done"),
+    ]
+    conversation = run()
+
+    assert conversation.ended
+    assert conversation.suite_source == joined
+    assert fake_pytest == [joined]
+    assert agent.turns[1][-1]["content"] == WRITE_STORED
+    assert agent.turns[2][-1]["content"].startswith(
+        "pytest ran your suite: 2 test functions, 1 passed, 0 failed"
+    )
+
+
 def test_a_banked_backup_is_offered_by_the_empty_session_guard(conversation):
     conversation.backup = "def test_a():\n    ass"
 

@@ -717,7 +717,7 @@ def test_identical_suite_calls_restart_then_end(agent, run, fake_pytest):
     assert len(agent.turns) == 1 + 2 * llmagent._MAX_IDENTICAL_SUITE_LOOPS
 
 
-def test_a_restart_serves_a_seen_call_once_more(agent, run):
+def test_a_restart_serves_seen_reads_again(agent, run):
     agent.script[:] = [
         _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
         *_identical_reads(),
@@ -939,8 +939,34 @@ def test_the_guard_never_seeds_over_an_existing_suite(agent, run, fake_pytest):
     assert agent.turns[2][-1] == {"role": "user", "content": NEVER_SUBMITTED}
 
 
+def test_a_restart_rereads_and_records_its_notice(agent, run, fake_pytest, monkeypatch):
+    records = []
+    monkeypatch.setattr(llmagent, "write_record", records.append)
+    agent.script[:] = (
+        [_assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 3, 5, 7)]
+        + [
+            _assistant(tool_calls=[("read_module", {"offset": line})])
+            for line in (9, 11, 13, 15, 17)
+        ]
+        + [_assistant(tool_calls=[("read_module", {"offset": 1, "limit": 2})])]
+        + [_assistant(content="done")] * 3
+    )
+    _deadline_past(agent)
+    conversation = run()
+
+    assert conversation.ended
+    assert fake_pytest == [SEED_SOURCE]
+    assert agent.turns[9][2]["content"] == SEEDED_FRESH_42
+    assert "   1 | " in agent.turns[10][-1]["content"]
+    assert records[9].prompt == [{"role": "user", "content": SEEDED_FRESH_42}]
+
+
 def test_a_stuck_restart_seeds_the_empty_session(agent, run, fake_pytest):
-    agent.script[:] = _identical_reads() * 3
+    agent.script[:] = _identical_reads() * 2 + [
+        _assistant(content="done"),
+        _assistant(content="done"),
+        _assistant(content="done"),
+    ]
     conversation = run()
 
     assert conversation.suite_source == SEED_SOURCE

@@ -138,14 +138,13 @@ _EMPTY_COMMIT_ESCAPE = (
 
 _FRESH_CONTEXT_NOTICE = (
     "Your previous session on this module ended in a loop of repeated tool "
-    "calls, so this is a fresh conversation. Everything from it is still "
+    "calls, so this is a fresh conversation. Everything you made is still "
     "there: your suite (see read_suite), the tests kept so far, and your "
-    "remaining budget (budget_left). Do NOT re-read the module from the "
-    "start: read_suite and get_coverage_overview tell you where you stand. "
-    "A call repeating one already answered here gets that same answer again, "
-    "and a session that keeps repeating calls gets ended, so vary what you "
-    "do: fix a failing test with replace_test, probe something you have not "
-    "probed, or submit the suite as it stands."
+    "remaining budget (budget_left). The context tools are yours again, but "
+    "do not re-read the module from the start: read_suite and "
+    "get_coverage_overview tell you where you stand first. Then vary what "
+    "you do: fix a failing test with replace_test, probe something you have "
+    "not probed, or submit the suite as it stands."
 )
 
 _OUTPUT_LIMIT_NOTICE = (
@@ -292,7 +291,6 @@ class _HarnessSession:
         self.withdraw_notice = ""
         self.repeat_refusals = 0
         self.seen_context_calls: set[str] = set()
-        self.reservable: set[str] = set()
         self.last_result: str | None = None
         self.identical_results = 0
         self.last_call: str | None = None
@@ -328,12 +326,9 @@ class _HarnessSession:
 
         self.messages = [dict(message) for message in self.request.messages]
         self.messages.append({"role": "user", "content": notice})
-        self.sent_upto = 0
+        self.sent_upto = len(self.request.messages) - 1
         self.current_context_size = 0
-        seen = self.seen_context_calls
         self._reset_guards()
-        self.seen_context_calls = seen
-        self.reservable = set(seen)
 
         return False
 
@@ -438,11 +433,9 @@ class _HarnessSession:
 
         self.messages = [dict(message) for message in self.request.messages]
         self.messages.append({"role": "user", "content": notice})
-        self.sent_upto = 0
+        self.sent_upto = len(self.request.messages) - 1
         self.current_context_size = 0
-        refusals = self.guard_refusals
         self._reset_guards()
-        self.guard_refusals = refusals
 
         return False
 
@@ -559,13 +552,6 @@ class _HarnessSession:
             )
 
         if key not in self.seen_context_calls:
-            return ""
-
-        if key in self.reservable:
-            # The call's answer left the conversation with the history a
-            # restart replaced: the model lacks it again, so it gets served
-            # one last time.
-            self.reservable.discard(key)
             return ""
 
         return self._refuse_repeat(name)

@@ -112,6 +112,7 @@ _MAX_GUARD_REFUSALS = 2
 _MAX_EMPTY_SESSION_REFUSALS = 5
 _MAX_EMPTY_COMMIT_REFUSALS = 2
 _WRITE_FIRST_AFTER_CALLS = 4
+_PROBE_LOOP_AFTER_CALLS = 4
 _MAX_STUCK_RESTARTS = 1
 _MAX_CONTEXT_RESTARTS = 2
 _MAX_FAILED_NAMED = 5
@@ -240,7 +241,7 @@ def _build_tools(
         ReadSuiteTool(conversation),
         ReplaceTestTool(conversation),
         EditTool(conversation),
-        RunPythonTool(),
+        RunPythonTool(conversation),
         BudgetLeftTool(conversation),
     ]
 
@@ -492,6 +493,25 @@ class _HarnessSession:
             "submit them, or answer without a tool call to stop."
         )
 
+    def _last_run_broken(self) -> bool:
+        """Whether the suite holds tests but none of them passed its last run.
+
+        Returns:
+            True when the suite has test functions and either never ran or
+            ran with every test failing.
+        """
+        conversation = self.conversation
+
+        if not get_test_function_names(conversation.suite_source):
+            return False
+
+        if conversation.pytest_runs == 0:
+            return True
+
+        outcomes = conversation.last_run.get("outcomes", {})
+
+        return not any(status == "PASSED" for status in outcomes.values())
+
     def _refusal_for(self, name: str, key: str) -> str:
         """The refusal a call meets before it is served, or "" when served.
 
@@ -522,6 +542,19 @@ class _HarnessSession:
                 " the moment they run, so an early imperfect test is worth more"
                 " than another read; after submitting, reads and probes are"
                 " yours again."
+            )
+
+        if (
+            name == "run_python"
+            and self._last_run_broken()
+            and self.conversation.probe_streak >= _PROBE_LOOP_AFTER_CALLS
+        ):
+            return (
+                "run_python: your last probes banked nothing while "
+                "your tests all fail. A probe is not a fix: change the "
+                "suite with replace_test(name, code), then call "
+                "submit_suite. Once a submission has a test passing, "
+                "the probes are yours again."
             )
 
         if key not in self.seen_context_calls:

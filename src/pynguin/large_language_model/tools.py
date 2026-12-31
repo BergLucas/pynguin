@@ -459,6 +459,7 @@ class Conversation:
         self.pytest_dir: Path | None = None
         self.unrun_edits = 0
         self.empty_commit_streak = 0
+        self.probe_streak = 0
         self.speed: float | None = None
         self.context_used = 0
         self.ended = False
@@ -516,6 +517,7 @@ def run_suite(conversation: Conversation) -> str:
     conversation.pytest_dir = tests_dir
     conversation.pytest_runs += 1
     conversation.unrun_edits = 0
+    conversation.probe_streak = 0
 
     run = _exec_pytest(conversation, tests_dir, suite_file)
     conversation.last_run = run
@@ -2115,6 +2117,14 @@ class RunPythonTool:
         ["code"],
     )
 
+    def __init__(self, conversation: Conversation) -> None:
+        """Creates the tool.
+
+        Args:
+            conversation: The conversation.
+        """
+        self._conversation = conversation
+
     def __call__(self, code: str = "", mode: str = "plain") -> str:
         """Executes the snippet in a subprocess and reports what it printed.
 
@@ -2125,6 +2135,8 @@ class RunPythonTool:
         Returns:
             The snippet's stdout and error, or the launch failure.
         """
+        self._conversation.probe_streak += 1
+
         code = code if isinstance(code, str) else str(code)
 
         if not code.strip():

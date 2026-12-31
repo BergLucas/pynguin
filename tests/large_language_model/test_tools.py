@@ -948,8 +948,8 @@ Your file defines no test_ functions: pytest collected nothing. Define module-le
     assert SubmitSuiteTool(conversation)() == expected
 
 
-def test_run_python_reports_what_the_snippet_printed():
-    run_python = RunPythonTool()
+def test_run_python_reports_what_the_snippet_printed(conversation):
+    run_python = RunPythonTool(conversation)
 
     expected = """probe exit=0
 stdout:
@@ -964,8 +964,8 @@ boom"""
     assert run_python() == "run_python: pass Python code to execute."
 
 
-def test_run_python_runs_test_snippets_under_pytest():
-    run_python = RunPythonTool()
+def test_run_python_runs_test_snippets_under_pytest(conversation):
+    run_python = RunPythonTool(conversation)
 
     snippet = "def test_ok():\n    assert 1 + 1 == 2\n"
     assert run_python(code=snippet, mode="pytest").startswith("pytest exit=0")

@@ -158,6 +158,13 @@ WRITE_FIRST = (
     "after submitting, reads and probes are yours again."
 )
 
+PROBE_REFUSAL = (
+    "run_python: your last probes banked nothing while your tests all fail. A "
+    "probe is not a fix: change the suite with replace_test(name, code), then "
+    "call submit_suite. Once a submission has a test passing, the probes are "
+    "yours again."
+)
+
 BUDGET_EXHAUSTED = (
     "Context-tool budget of 1 calls exhausted: work on from what you already "
     "read, or run and submit tests."
@@ -569,6 +576,87 @@ def test_probes_spend_the_write_first_budget(agent, run):
 
     assert refusal["role"] == "tool"
     assert refusal["content"] == WRITE_FIRST
+
+
+def _failing_pytest(monkeypatch):
+    """Stands in for the pytest subprocess, answering with an all-failing run."""
+
+    def fake(_conversation, *_):
+        return {
+            "exit": 1,
+            "percent": 21.0,
+            "outcomes": {"test_add_zero": "FAILED"},
+            "output": "",
+        }
+
+    monkeypatch.setattr(tools_module, "_exec_pytest", fake)
+
+
+def _probe(i):
+    return _assistant(tool_calls=[("run_python", {"code": f"print({i})"})])
+
+
+def _tool_messages(agent):
+    return [m["content"] for m in agent.turns[-1] if m["role"] == "tool"]
+
+
+def test_probing_all_failing_tests_gets_refused(agent, run, monkeypatch):
+    _failing_pytest(monkeypatch)
+    fixed = "def test_add_zero():\n    assert 1 == 1\n"
+    agent.script[:] = (
+        [
+            _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+            _assistant(tool_calls=[("submit_suite", {})]),
+        ]
+        + [_probe(i) for i in range(4)]
+        + [_probe(9)]
+        + [
+            _assistant(tool_calls=[("replace_test", {"name": "test_add_zero", "code": fixed})]),
+            _assistant(tool_calls=[("submit_suite", {})]),
+            _probe(10),
+        ]
+        + [_assistant(content="done")]
+    )
+    _deadline_past(agent)
+    conversation = run()
+
+    assert conversation.ended
+    assert _tool_messages(agent).count(PROBE_REFUSAL) == 1
+    assert "probe exit=0" in _tool_messages(agent)[-1]
+
+
+def test_probes_stay_refused_until_a_submission(agent, run, monkeypatch):
+    _failing_pytest(monkeypatch)
+    agent.script[:] = (
+        [
+            _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+            _assistant(tool_calls=[("submit_suite", {})]),
+        ]
+        + [_probe(i) for i in range(4)]
+        + [_probe(4), _probe(5), _probe(6)]
+        + [_assistant(content="done")]
+    )
+    _deadline_past(agent)
+    conversation = run()
+
+    assert conversation.ended
+    assert _tool_messages(agent).count(PROBE_REFUSAL) == 3
+
+
+def test_probing_a_partially_passing_suite_is_free(agent, run, fake_pytest):  # noqa: ARG001
+    agent.script[:] = (
+        [
+            _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+            _assistant(tool_calls=[("submit_suite", {})]),
+        ]
+        + [_probe(i) for i in range(8)]
+        + [_assistant(content="done")]
+    )
+    _deadline_past(agent)
+    conversation = run()
+
+    assert conversation.ended
+    assert _tool_messages(agent).count(PROBE_REFUSAL) == 0
 
 
 def test_writing_lifts_the_write_first_guard(agent, run, fake_pytest):

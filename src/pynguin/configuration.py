@@ -1389,7 +1389,7 @@ class LLMConfiguration:
     conversation once the budget is spent, the harness tools stay available
     either way."""
 
-    harness_max_turns: int = 75
+    harness_max_turns: int = 150
     """The maximum number of assistant turns in the harness conversation,
     counting turns with tool calls and the final answer.  Bounds the agent loop
     independently of the tool-call budget."""

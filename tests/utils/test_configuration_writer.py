@@ -109,7 +109,7 @@ max_llm_interventions = -1
 min_remaining_budget_for_llm = 45
 max_context_chars = 64000
 context_representation = "SOURCE"
-harness_max_turns = 75
+harness_max_turns = 150
 harness_stream_turns = true
 harness_max_output_tokens = 8192
 harness_output_limit_continuations = 2
@@ -398,7 +398,7 @@ def expected_txt(tmp_path):
  'max_plateau_len=25, llm_queries_per_stall=1, max_llm_interventions=-1, '
  'min_remaining_budget_for_llm=45, max_context_chars=64000, '
  "context_representation=<ContextRepresentation.SOURCE: 'SOURCE'>, "
- 'context_tools_max_calls=None, harness_max_turns=75, '
+ 'context_tools_max_calls=None, harness_max_turns=150, '
  'harness_stream_turns=True, harness_max_output_tokens=8192, '
  'harness_output_limit_continuations=2, harness_context_window=0, '
  'harness_context_buffer=4096, max_retries=8, request_timeout=30.0, '
@@ -593,7 +593,7 @@ False
 --large_language_model.harness_max_output_tokens
 8192
 --large_language_model.harness_max_turns
-75
+150
 --large_language_model.harness_output_limit_continuations
 2
 --large_language_model.harness_stream_turns

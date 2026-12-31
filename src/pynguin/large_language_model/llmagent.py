@@ -12,6 +12,7 @@ import contextlib
 import copy
 import dataclasses
 import datetime
+import hashlib
 import inspect
 import json
 import logging
@@ -777,7 +778,8 @@ class _HarnessSession:
         Returns:
             The result message the model gets back.
         """
-        key = f"{name}|{arguments or ''}"
+        call_id = f"{name}|{arguments or ''}"
+        key = hashlib.sha256(call_id.encode("utf-8")).hexdigest()
 
         if refusal := self._refusal_for(name, key):
             result = refusal

@@ -120,7 +120,7 @@ NO_BLOCK = (
 
 ESCAPE = (
     " You have now tried this twice with nothing to commit. Do it "
-    "differently: call write_suite again with a few tests enough in its code "
+    "differently: call write_suite again with a few tests in its code "
     "argument, then call submit_suite. If you only have one test, add it with "
     "replace_test(name=..., code=...) instead."
 )
@@ -151,12 +151,11 @@ WITHDRAWN = (
 
 WRITE_FIRST = (
     "You spent 4 reads and probes and your suite still has no test. Write one "
-    "now: end your next message with a ```python block holding the suite and "
-    "call write_suite (or add one test with replace_test(name, code)) from what "
-    "you have already seen, then submit it with submit_suite. Tests bank their "
-    "coverage the moment they run, so an early imperfect test is worth more than "
-    "another read; after submitting, reads and probes are yours again (and a "
-    "failing test is exactly what a probe is for)."
+    "now: call write_suite with a few tests from what you have already seen as "
+    "its code argument (or put them in a ```python block at the END of this "
+    "message), then call submit_suite. Tests bank their coverage the moment "
+    "they run, so an early imperfect test is worth more than another read; "
+    "after submitting, reads and probes are yours again."
 )
 
 BUDGET_EXHAUSTED = (

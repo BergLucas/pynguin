@@ -515,13 +515,13 @@ class _HarnessSession:
         ):
             return (
                 f"You spent {seen} reads and probes and your suite"
-                " still has no test. Write one now: end your next message with"
-                " a ```python block holding the suite and call write_suite (or add"
-                " one test with replace_test(name, code)) from what you have"
-                " already seen, then submit it with submit_suite. Tests bank their"
-                " coverage the moment they run, so an early imperfect test is worth"
-                " more than another read; after submitting, reads and probes are"
-                " yours again (and a failing test is exactly what a probe is for)."
+                " still has no test. Write one now: call write_suite with a few"
+                " tests from what you have already seen as its code argument"
+                " (or put them in a ```python block at the END of this"
+                " message), then call submit_suite. Tests bank their coverage"
+                " the moment they run, so an early imperfect test is worth more"
+                " than another read; after submitting, reads and probes are"
+                " yours again."
             )
 
         if key not in self.seen_context_calls:

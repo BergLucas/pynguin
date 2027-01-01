@@ -49,7 +49,7 @@ class GenerationAlgorithm(Generic[A]):  # noqa: PLR0904
         self._test_cluster: ModuleTestCluster
         self._test_factory: tf.TestFactory
         self._selection_function: SelectionFunction
-        self._stopping_conditions: list[StoppingCondition]
+        self._stopping_conditions: list[StoppingCondition] = []
         self._crossover_function: CrossOverFunction
         self._ranking_function: RankingFunction
         self._test_case_fitness_functions: OrderedSet[ff.TestCaseFitnessFunction] = OrderedSet()

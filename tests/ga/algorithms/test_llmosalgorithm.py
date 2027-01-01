@@ -19,7 +19,10 @@ import pynguin.ga.testsuitechromosome as tsc
 import pynguin.utils.statistics.stats as stat
 from pynguin.analyses.module import generate_test_cluster
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm
-from pynguin.ga.stoppingcondition import MaxSearchTimeStoppingCondition
+from pynguin.ga.stoppingcondition import (
+    MaxIterationsStoppingCondition,
+    MaxSearchTimeStoppingCondition,
+)
 from pynguin.large_language_model.llmagent import LLMAgent
 from pynguin.large_language_model.llmtestcasehandler import LLMGeneration
 from pynguin.large_language_model.targets import PropertyTarget, TargetDiagnosis
@@ -514,6 +517,22 @@ def test_enough_budget_for_llm_allows_when_ample(mock_config, llmosa_algorithm):
     condition.before_search_start(time.time_ns())
     llmosa_algorithm._stopping_conditions = [condition]
     assert llmosa_algorithm._enough_budget_for_llm() is True
+
+
+def test_find_search_deadline_without_a_time_condition_is_none(llmosa_algorithm):
+    llmosa_algorithm._stopping_conditions = []
+    assert llmosa_algorithm._find_search_deadline() is None
+    llmosa_algorithm._stopping_conditions = [MaxIterationsStoppingCondition(10)]
+    assert llmosa_algorithm._find_search_deadline() is None
+
+
+def test_find_search_deadline_reads_the_remaining_search_time(llmosa_algorithm, monkeypatch):
+    condition = MaxSearchTimeStoppingCondition(120)
+    condition.reset()
+    llmosa_algorithm._stopping_conditions = [condition]
+    monkeypatch.setattr(llmosa_module.time, "monotonic", lambda: 1000.0)
+
+    assert llmosa_algorithm._find_search_deadline() == 1120.0
 
 
 def test_breed_next_generation(llmosa_algorithm):

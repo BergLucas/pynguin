@@ -1244,9 +1244,26 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             len(self._archive.solutions),
         )
 
+    def _find_search_deadline(self) -> float | None:
+        """Find the search time deadline from the stopping conditions.
+
+        Returns:
+            The search time deadline, or None if no search time limit is configured.
+        """
+        for stopping_condition in self._stopping_conditions:
+            if isinstance(stopping_condition, MaxSearchTimeStoppingCondition):
+                return (
+                    time.monotonic()
+                    + stopping_condition.limit()
+                    - stopping_condition.current_value()
+                )
+
+        return None
+
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self._llm_accounting.search_started()
         self.before_search_start()
+        self.model.set_search_deadline(self._find_search_deadline())
         self._number_of_goals = len(self._test_case_fitness_functions)
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
 

@@ -17,11 +17,7 @@ import pynguin.configuration as config
 import pynguin.ga.algorithms.llmharnessalgorithm as harness_module
 import pynguin.generator as generator_module
 import pynguin.utils.statistics.stats as stat
-from pynguin.ga.algorithms.llmharnessalgorithm import LLMHarnessAlgorithm, search_deadline
-from pynguin.ga.stoppingcondition import (
-    MaxIterationsStoppingCondition,
-    MaxSearchTimeStoppingCondition,
-)
+from pynguin.ga.algorithms.llmharnessalgorithm import LLMHarnessAlgorithm
 from pynguin.large_language_model.tools import Conversation
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
@@ -65,21 +61,8 @@ def algorithm():
     return algorithm
 
 
-def test_search_deadline_without_a_time_condition_is_none():
-    assert search_deadline([]) is None
-    assert search_deadline([MaxIterationsStoppingCondition(10)]) is None
-
-
-def test_search_deadline_reads_the_remaining_search_time(monkeypatch):
-    condition = MaxSearchTimeStoppingCondition(120)
-    condition.reset()
-    monkeypatch.setattr(harness_module.time, "monotonic", lambda: 1000.0)
-
-    assert search_deadline([condition]) == 1120.0
-
-
 def test_generate_tests_sets_the_deadline_and_runs_the_conversation(algorithm, monkeypatch):
-    monkeypatch.setattr(harness_module, "search_deadline", lambda _: 1234.5)
+    monkeypatch.setattr(algorithm, "_find_search_deadline", lambda: 1234.5)
 
     with patch.object(stat, "track_output_variable") as tracked:
         suite = algorithm.generate_tests()

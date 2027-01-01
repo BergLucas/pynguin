@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 import pynguin.configuration as config
 import pynguin.utils.statistics.stats as stat
 from pynguin.ga.algorithms.llmonlyalgorithm import LLMOnlyAlgorithm
-from pynguin.ga.stoppingcondition import MaxSearchTimeStoppingCondition, StoppingCondition
 from pynguin.large_language_model.llmagent import (
     get_importable_module_path,
     get_visibility_instructions,
@@ -25,27 +24,7 @@ from pynguin.large_language_model.prompts.harnessprompt import HarnessPrompt
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
     import pynguin.ga.testsuitechromosome as tsc
-
-
-def search_deadline(stopping_conditions: Iterable[StoppingCondition]) -> float | None:
-    """Find the search time deadline from the stopping conditions.
-
-    Args:
-        stopping_conditions: The stopping conditions of the search.
-
-    Returns:
-        The search time deadline, or None if no search time limit is configured.
-    """
-    for stopping_condition in stopping_conditions:
-        if isinstance(stopping_condition, MaxSearchTimeStoppingCondition):
-            return (
-                time.monotonic() + stopping_condition.limit() - stopping_condition.current_value()
-            )
-
-    return None
 
 
 class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
@@ -61,7 +40,7 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self.before_search_start()
 
-        deadline = search_deadline(self._stopping_conditions)
+        deadline = self._find_search_deadline()
 
         self.model.set_search_deadline(deadline)
 

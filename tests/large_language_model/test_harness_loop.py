@@ -32,8 +32,6 @@ SUT = "tests.fixtures.llm_tools.sample"
 
 SUITE = "def test_add_zero():\n    assert 0 == 0\n"
 
-SUITE_BLOCK = f"```python\n{SUITE}```"
-
 CONTEXT_SCHEMAS = [
     "list_modules",
     "get_module_outline",
@@ -71,9 +69,9 @@ NEVER_SUBMITTED = (
 
 BANKED = (
     "You have not submitted any test yet, so nothing was ever run or measured, "
-    "while you have a banked half-suite from a cut-off answer: call use_backup "
-    "to take it into your suite, fix its cut-off end with replace_test and run "
-    "it with submit_suite now."
+    "while you have a banked half-suite from a cut-off write_suite call: call "
+    "use_backup to take it into your suite, fix its cut-off end with "
+    "replace_test or edit and run it with submit_suite now."
 )
 
 SEEDED_STARTER_42 = (
@@ -110,12 +108,10 @@ COVERED_62 = (
     "still uncovered and write tests for them."
 )
 
-NO_BLOCK = (
-    "write_suite: nothing to commit: no code argument and no ```python block in "
-    "your message. Put the FULL suite source (imports and every test_ function) "
-    "in this call's code argument (or in one ```python block at the END of THIS "
-    "message) and call write_suite again. A message that only announces the "
-    "tests commits nothing."
+NO_CODE = (
+    "write_suite: nothing to commit: your call had no code argument. Put the "
+    "FULL suite source (imports and every test_ function) in this call's code "
+    "argument and call write_suite again."
 )
 
 ESCAPE = (
@@ -152,8 +148,7 @@ WITHDRAWN = (
 WRITE_FIRST = (
     "You spent 4 reads and probes and your suite still has no test. Write one "
     "now: call write_suite with a few tests from what you have already seen as "
-    "its code argument (or put them in a ```python block at the END of this "
-    "message), then call submit_suite. Tests bank their coverage the moment "
+    "its code argument, then call submit_suite. Tests bank their coverage the moment "
     "they run, so an early imperfect test is worth more than another read; "
     "after submitting, reads and probes are yours again."
 )
@@ -168,13 +163,6 @@ PROBE_REFUSAL = (
 BUDGET_EXHAUSTED = (
     "Context-tool budget of 1 calls exhausted: work on from what you already "
     "read, or run and submit tests."
-)
-
-PLAIN_BLOCK = (
-    "Your answer held a ```python block but no tool call, so nothing was written"
-    " or run. What you wrote is kept in the backup: call use_backup to take it"
-    " into your suite, or send the block again in the same message as a"
-    " write_suite call, then run it with submit_suite."
 )
 
 NO_TESTS = (
@@ -209,6 +197,15 @@ def _assistant(content=None, tool_calls=None):
 def _message(content=None, finish_reason=None):
     message = _assistant(content=content)
     message.finish_reason = finish_reason
+
+    return message
+
+
+def _cut_call(name, arguments, content=""):
+    """A streamed message cut off mid tool call, with raw truncated arguments."""
+    call = SimpleNamespace(id="call_0", function=SimpleNamespace(name=name, arguments=arguments))
+    message = SimpleNamespace(content=content, tool_calls=[call])
+    message.finish_reason = "length"
 
     return message
 
@@ -352,7 +349,7 @@ def _run_streamed(agent, run, *, stream_error=False):
 def test_conversation_serves_the_tools_and_keeps_history(agent, run, fake_pytest):
     agent.script[:] = [
         _assistant(tool_calls=[("read_module", {"offset": 14, "limit": 2})]),
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE})]),
         _assistant(tool_calls=[("submit_suite", {})]),
         _assistant(content="done"),
     ]
@@ -381,25 +378,6 @@ def test_conversation_serves_the_tools_and_keeps_history(agent, run, fake_pytest
     assert agent.turns[3][-1]["content"] == SUITE_RUN_REPORT
 
 
-def test_plain_answer_with_a_block_is_banked_and_sent_back(agent, run, fake_pytest):
-    agent.script[:] = [
-        _assistant(content=f"Here you go:\n{SUITE_BLOCK}"),
-        _assistant(tool_calls=[("use_backup", {"mode": "overwrite"})]),
-        _assistant(tool_calls=[("submit_suite", {})]),
-        _assistant(content="done"),
-        _assistant(content="done"),
-        _assistant(content="done"),
-    ]
-    conversation = run()
-
-    assert conversation.ended
-    assert conversation.backup == SUITE
-    assert agent.turns[1][-2] == {"role": "assistant", "content": f"Here you go:\n{SUITE_BLOCK}"}
-    assert agent.turns[1][-1] == {"role": "user", "content": PLAIN_BLOCK}
-    assert fake_pytest == [SUITE]
-    assert agent.turns[3][-1]["content"] == SUITE_RUN_REPORT
-
-
 def test_plain_answers_end_in_a_seeded_starter_import(agent, run, fake_pytest):
     refusals = llmagent._MAX_EMPTY_SESSION_REFUSALS
     agent.script[:] = [_assistant(content="I will write the tests now.")] * (refusals + 1)
@@ -408,7 +386,6 @@ def test_plain_answers_end_in_a_seeded_starter_import(agent, run, fake_pytest):
 
     assert conversation.ended
     assert conversation.pytest_runs == 1
-    assert conversation.last_answer == "I will write the tests now."
     assert conversation.suite_source == SEED_SOURCE
     assert fake_pytest == [SEED_SOURCE]
     assert len(agent.turns) == 1
@@ -431,7 +408,7 @@ def test_the_empty_session_refusal_seeds_and_shows_the_starter(agent, run, fake_
 
 def test_the_guard_keeps_the_model_working_after_a_run(agent, run, fake_pytest):
     agent.script[:] = [
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE}), ("submit_suite", {})]),
         _assistant(content="done"),
         _assistant(content="done"),
         _assistant(content="done"),
@@ -449,7 +426,6 @@ def test_failed_turn_ends_the_session(agent, run, fake_pytest):
     conversation = run()
 
     assert not conversation.ended
-    assert not conversation.last_answer
     assert conversation.suite_source == SEED_SOURCE
     assert fake_pytest == [SEED_SOURCE]
 
@@ -466,7 +442,7 @@ def test_repeated_context_call_is_refused_until_a_submission(agent, run, fake_py
     agent.script[:] = [
         _assistant(tool_calls=[("list_modules", {})]),
         _assistant(tool_calls=[("list_modules", {})]),
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE}), ("submit_suite", {})]),
         _assistant(tool_calls=[("list_modules", {})]),
         _assistant(content="done"),
     ]
@@ -550,7 +526,7 @@ def test_read_only_model_meets_the_write_first_guard(agent, run):
 def test_a_suite_without_tests_still_meets_the_write_first_guard(agent, run):
     imports = f"import pytest\n\nimport {SUT}\n"
     agent.script[:] = (
-        [_assistant(content=f"```python\n{imports}```", tool_calls=[("write_suite", {})])]
+        [_assistant(tool_calls=[("write_suite", {"code": imports})])]
         + [_assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 3, 5, 7, 9)]
         + [_assistant(content="done")]
     )
@@ -605,7 +581,7 @@ def test_probing_all_failing_tests_gets_refused(agent, run, monkeypatch):
     fixed = "def test_add_zero():\n    assert 1 == 1\n"
     agent.script[:] = (
         [
-            _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+            _assistant(tool_calls=[("write_suite", {"code": SUITE})]),
             _assistant(tool_calls=[("submit_suite", {})]),
         ]
         + [_probe(i) for i in range(4)]
@@ -629,7 +605,7 @@ def test_probes_stay_refused_until_a_submission(agent, run, monkeypatch):
     _failing_pytest(monkeypatch)
     agent.script[:] = (
         [
-            _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+            _assistant(tool_calls=[("write_suite", {"code": SUITE})]),
             _assistant(tool_calls=[("submit_suite", {})]),
         ]
         + [_probe(i) for i in range(4)]
@@ -646,7 +622,7 @@ def test_probes_stay_refused_until_a_submission(agent, run, monkeypatch):
 def test_probing_a_partially_passing_suite_is_free(agent, run, fake_pytest):  # noqa: ARG001
     agent.script[:] = (
         [
-            _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+            _assistant(tool_calls=[("write_suite", {"code": SUITE})]),
             _assistant(tool_calls=[("submit_suite", {})]),
         ]
         + [_probe(i) for i in range(8)]
@@ -663,7 +639,7 @@ def test_writing_lifts_the_write_first_guard(agent, run, fake_pytest):
     agent.script[:] = [
         _assistant(tool_calls=[("read_module", {"offset": line})]) for line in (1, 3, 5, 7)
     ] + [
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE}), ("submit_suite", {})]),
         _assistant(tool_calls=[("read_module", {"offset": 9})]),
         _assistant(content="done"),
     ]
@@ -686,7 +662,7 @@ def _identical_reads():
 
 def test_identical_answers_restart_the_conversation(agent, run):
     agent.script[:] = (
-        [_assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})])]
+        [_assistant(tool_calls=[("write_suite", {"code": SUITE})])]
         + _identical_reads() * 2
         + [_assistant(content="never reached")]
     )
@@ -707,9 +683,9 @@ def test_identical_answers_restart_the_conversation(agent, run):
 
 def test_identical_suite_calls_restart_then_end(agent, run, fake_pytest):
     submitting = _assistant(tool_calls=[("submit_suite", {})])
-    agent.script[:] = [_assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})])] + [
-        submitting
-    ] * (2 * llmagent._MAX_IDENTICAL_SUITE_LOOPS)
+    agent.script[:] = [_assistant(tool_calls=[("write_suite", {"code": SUITE})])] + [submitting] * (
+        2 * llmagent._MAX_IDENTICAL_SUITE_LOOPS
+    )
     conversation = run()
 
     assert not conversation.ended
@@ -719,7 +695,7 @@ def test_identical_suite_calls_restart_then_end(agent, run, fake_pytest):
 
 def test_a_restart_serves_seen_reads_again(agent, run):
     agent.script[:] = [
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE})]),
         *_identical_reads(),
         _read("add"),
         _assistant(tool_calls=[("read_suite", {})]),
@@ -749,7 +725,7 @@ def test_records_trace_the_new_input_and_the_tool_calls(agent, run, fake_pytest,
     monkeypatch.setattr(llmagent, "write_record", records.append)
     agent.script[:] = [
         _assistant(tool_calls=[("list_modules", {})]),
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE}), ("submit_suite", {})]),
         _assistant(content="done"),
         _assistant(content="done"),
         _assistant(content="done"),
@@ -774,7 +750,7 @@ def test_records_trace_the_new_input_and_the_tool_calls(agent, run, fake_pytest,
 def test_only_context_calls_count_toward_the_tool_stat(agent, run, fake_pytest):
     agent.script[:] = [
         _assistant(tool_calls=[("list_modules", {})]),
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE}), ("submit_suite", {})]),
         _assistant(content="done"),
     ]
     _deadline_past(agent)
@@ -827,19 +803,24 @@ def test_an_output_cut_continues_from_its_partial_text(agent, run, monkeypatch):
     assert second[-1] == {"role": "user", "content": OUTPUT_LIMIT}
 
 
-def test_a_cut_off_block_is_offered_through_the_backup(agent, run, monkeypatch):
+def test_a_cut_off_write_suite_code_is_banked_and_resumable(agent, run, monkeypatch, fake_pytest):
     monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", True)
+    written = "def test_add_zero():\n    assert add(0, 0) == 0\n\n"
+    cut = json.dumps({"code": written})[:-2]
     agent.script[:] = [
-        _message(content="```python\ndef test_a():", finish_reason="length"),
+        _cut_call("write_suite", cut),
         _assistant(tool_calls=[("use_backup", {})]),
+        _assistant(tool_calls=[("submit_suite", {})]),
+        _assistant(content="done"),
         _assistant(content="done"),
     ]
     conversation = _run_streamed(agent, run)
 
     assert conversation.ended
+    assert conversation.backup == written
     assert agent.turns[1][-1]["content"] == OUTPUT_LIMIT + BACKUP_KEPT
     assert agent.turns[2][-1]["content"].startswith("use_backup: the banked text is appended")
-    assert conversation.suite_source == "def test_a():\n"
+    assert fake_pytest == ["def test_add_zero():\n    assert add(0, 0) == 0\n"]
 
 
 def test_output_limit_continuations_are_bounded(agent, run, monkeypatch):
@@ -928,7 +909,7 @@ def test_the_finish_guard_seeds_an_empty_session(
 
 def test_the_guard_never_seeds_over_an_existing_suite(agent, run, fake_pytest):
     refusals = llmagent._MAX_EMPTY_SESSION_REFUSALS
-    agent.script[:] = [_assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})])] + [
+    agent.script[:] = [_assistant(tool_calls=[("write_suite", {"code": SUITE})])] + [
         _assistant(content="done")
     ] * (refusals + 1)
     conversation = run()
@@ -997,7 +978,7 @@ def context_window(monkeypatch, tokens, buffer=500):
 def test_a_filled_context_restarts_the_conversation_before_the_next_send(agent, run, monkeypatch):
     context_window(monkeypatch, 2000)
     agent.script[:] = [
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE})]),
         _big(2000, tool_calls=[("read_suite", {})]),
         _assistant(content="done"),
     ]
@@ -1018,7 +999,7 @@ def test_a_context_restart_survives_the_suite_and_the_last_run(
 ):
     context_window(monkeypatch, 2000)
     agent.script[:] = [
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {}), ("submit_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE}), ("submit_suite", {})]),
         _big(2000, tool_calls=[("read_suite", {})]),
         _assistant(content="done"),
         _assistant(content="done"),
@@ -1035,21 +1016,24 @@ def test_a_context_restart_survives_the_suite_and_the_last_run(
     assert fake_pytest == [SUITE]
 
 
-def test_a_context_restart_banks_a_cut_off_write(agent, run, monkeypatch):
+def test_a_context_restart_offers_the_banked_cut_off_code(agent, run, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "harness_stream_turns", True)
     context_window(monkeypatch, 2000)
-    partial = f"{'y' * 8000}\n```python\ndef test_x():\n    pass"
+    written = "def test_x():\n    pass\n"
+    cut = json.dumps({"code": written})[:-2]
     agent.script[:] = [
-        _assistant(tool_calls=[("read_suite", {})]),
-        _assistant(content=partial, tool_calls=[("read_suite", {})]),
+        _cut_call("write_suite", cut),
+        _big(2000, tool_calls=[("read_suite", {})]),
         _assistant(content="done"),
     ]
     _deadline_past(agent)
     conversation = run()
 
     assert conversation.ended
-    assert conversation.backup == "def test_x():\n    pass"
+    assert conversation.backup == written
     assert agent.turns[2][2]["content"].endswith(
-        "Your last answer was cut off mid-suite: use_backup takes it in."
+        "Your last write_suite call was cut off mid-suite: call use_backup "
+        "to take it into your suite."
     )
 
 
@@ -1127,10 +1111,9 @@ def test_an_append_then_submit_session_keeps_the_concatenated_suite(agent, run, 
     added = "def test_add_two():\n    assert 2 == 2\n"
     joined = f"{SUITE}\n{added}"
     agent.script[:] = [
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE})]),
         _assistant(
-            content=f"```python\n{added}```",
-            tool_calls=[("write_suite", {"mode": "append"}), ("submit_suite", {})],
+            tool_calls=[("write_suite", {"code": added, "mode": "append"}), ("submit_suite", {})]
         ),
         _assistant(content="done"),
         _assistant(content="done"),
@@ -1193,8 +1176,8 @@ def test_a_second_empty_commit_gets_the_escape(agent, run):
     conversation = run()
 
     assert conversation.ended
-    assert agent.turns[1][-1]["content"] == NO_BLOCK
-    assert agent.turns[2][-1]["content"] == NO_BLOCK + ESCAPE
+    assert agent.turns[1][-1]["content"] == NO_CODE
+    assert agent.turns[2][-1]["content"] == NO_CODE + ESCAPE
 
 
 def test_the_edit_tools_nudge_after_three_unrun_edits(agent, run):
@@ -1203,7 +1186,6 @@ def test_the_edit_tools_nudge_after_three_unrun_edits(agent, run):
     )
     agent.script[:] = [
         _assistant(
-            content=SUITE_BLOCK,
             tool_calls=[
                 (
                     "replace_test",
@@ -1225,7 +1207,6 @@ def test_the_edit_tools_nudge_after_three_unrun_edits(agent, run):
 def test_edits_left_unrun_are_run_once_at_the_end(agent, run, fake_pytest):
     agent.script[:] = [
         _assistant(
-            content=SUITE_BLOCK,
             tool_calls=[("replace_test", {"name": "test_add_zero", "code": SUITE})],
         ),
         _assistant(content="done"),
@@ -1256,7 +1237,7 @@ def test_a_breaking_edit_at_the_end_keeps_the_better_coverage(agent, run, monkey
 
     monkeypatch.setattr(tools_module, "_exec_pytest", fake_exec_pytest)
     agent.script[:] = [
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE})]),
         _assistant(tool_calls=[("submit_suite", {})]),
         _assistant(tool_calls=[("replace_test", {"name": "test_add_zero", "code": fixed})]),
         _assistant(content="done"),
@@ -1274,7 +1255,7 @@ def test_a_breaking_edit_at_the_end_keeps_the_better_coverage(agent, run, monkey
 def test_a_run_at_the_end_of_the_session_still_gets_its_edits_run(agent, run, fake_pytest):
     fixed = "def test_add_zero():\n    assert 1 == 1\n"
     agent.script[:] = [
-        _assistant(content=SUITE_BLOCK, tool_calls=[("write_suite", {})]),
+        _assistant(tool_calls=[("write_suite", {"code": SUITE})]),
         _assistant(tool_calls=[("submit_suite", {})]),
         _assistant(tool_calls=[("replace_test", {"name": "test_add_zero", "code": fixed})]),
         _assistant(content="done"),

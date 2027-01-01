@@ -1470,6 +1470,22 @@ files = [
 ]
 
 [[package]]
+name = "partialjson"
+version = "1.2.2"
+description = "Parse incomplete or partial JSON, e.g. from a streaming LLM response"
+optional = true
+python-versions = ">=3.8"
+groups = ["main"]
+markers = "extra == \"openai\""
+files = [
+    {file = "partialjson-1.2.2-py3-none-any.whl", hash = "sha256:1c9735b54c17b414ec0dca3a61f5a40894eac4447133f782e01eef2883756fe7"},
+    {file = "partialjson-1.2.2.tar.gz", hash = "sha256:02d6d54b05c53b2ba547ea1b4039ad9427514ceee1a115038b2a7ee132a4fc4f"},
+]
+
+[package.extras]
+json5 = ["json5"]
+
+[[package]]
 name = "pathspec"
 version = "0.12.1"
 description = "Utility library for gitignore style pattern matching of file paths."
@@ -3078,10 +3094,10 @@ files = [
 [extras]
 fandango-faker = ["faker", "fandango-fuzzer"]
 numpy = ["numpy"]
-openai = ["httpx", "openai", "python-dotenv", "pyyaml"]
+openai = ["httpx", "openai", "partialjson", "python-dotenv", "pyyaml"]
 typing = ["mypy", "typing-extensions"]
 
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10, <3.16"
-content-hash = "8a135bcc6bbdf42247b47040604675e54460709dda36721f8fd3b2713b49b8da"
+content-hash = "41c298d574345b4c1f5f669eba2399c432dd5ec176bc7576b78dbf05ca44cd4f"

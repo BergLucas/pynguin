@@ -58,8 +58,6 @@ _NO_TESTS_MESSAGE = (
     "the module outline and write your tests from it."
 )
 
-_BLOCK_FENCE = re.compile(r"^[ \t]*```[ \t]*[A-Za-z0-9_+-]*[ \t]*$", re.MULTILINE)
-
 _COLLECTION_ERROR_RECIPE = (
     "A collection error means pytest could not even import your file, so "
     "none of your tests ran. Fix the syntax error the traceback names, or, "
@@ -381,42 +379,6 @@ def _numbered_lines(lines: list[str], start: int, end: int, grep: str = "") -> l
     return kept
 
 
-def _final_block(text: str) -> str | None:
-    """The last fenced code block of an answer, when nothing follows it.
-
-    A block left open by an answer cut off mid generation counts too.
-
-    Args:
-        text: The text of an assistant answer.
-
-    Returns:
-        The last block's text (possibly truncated), or None when the answer
-        holds no block at its end.
-    """
-    closed: tuple[str, int] | None = None
-    open_body: str | None = None
-    inside = False
-    body_start = 0
-
-    for fence in _BLOCK_FENCE.finditer(text):
-        if inside:
-            closed = (text[body_start : fence.start()], fence.end())
-        else:
-            body_start = text.find("\n", fence.start()) + 1
-        inside = not inside
-
-    if inside:
-        open_body = text[body_start:]
-
-    if open_body is not None:
-        return open_body or None
-
-    if closed is None or text[closed[1] :].strip():
-        return None
-
-    return closed[0] or None
-
-
 def _module_source_path() -> Path | None:
     """The source file of the module under test.
 
@@ -433,12 +395,7 @@ def _module_source_path() -> Path | None:
 
 
 class Conversation:
-    """The suite state one test-generation conversation shares.
-
-    The model's current answer, the suite source, the coverage report of the
-    last run, and the counters the conversation guards judge the model's
-    attempts against.
-    """
+    """The suite state one test-generation conversation shares."""
 
     def __init__(self, deadline: float | None = None) -> None:
         """Creates the conversation state.
@@ -448,7 +405,6 @@ class Conversation:
                 for no deadline.
         """
         self.deadline = deadline
-        self.last_answer = ""
         self.suite_source = ""
         self.backup = ""
         self.coverage: CoverageReport | None = None
@@ -463,24 +419,6 @@ class Conversation:
         self.speed: float | None = None
         self.context_used = 0
         self.ended = False
-
-    def bank_backup(self, text: str) -> bool:
-        """Keeps the suite text of an answer that was cut off mid generation.
-
-        Args:
-            text: The partial answer text.
-
-        Returns:
-            True if a block was banked (the loop then says so in its notice).
-        """
-        block = _final_block(text)
-
-        if not block or not block.strip():
-            return False
-
-        self.backup = block
-
-        return True
 
 
 def run_suite(conversation: Conversation) -> str:
@@ -1582,24 +1520,18 @@ class WriteSuiteTool:
 
     schema = _tool(
         "write_suite",
-        "Commit a test suite: pass its source as the `code` argument, or end "
-        "this message with one ```python block and call write_suite (the "
-        "block is safer: the output limit can cut an argument off, it cannot "
-        "cut a message you partially written). With mode='overwrite' (the "
-        "default) the source holds the WHOLE suite (the imports and every "
-        "test_ function) and replaces your suite with it; with mode='append' "
-        "it holds ONLY the new tests and they are added to your suite, "
-        "cheaper than re-sending it whole. Prefer replace_test or edit to "
-        "change one test of an existing suite. The source is stored, not run: "
-        "chain a submit_suite call after this one to write and run in one "
-        "message.",
+        "Commit a test suite: pass its source as the `code` argument. With "
+        "mode='overwrite' (the default) the source holds the WHOLE suite (the "
+        "imports and every test_ function) and replaces your suite with it; "
+        "with mode='append' it holds ONLY the new tests and they are added to "
+        "your suite, cheaper than re-sending it whole. Prefer replace_test or "
+        "edit to change one test of an existing suite. The source is stored, "
+        "not run: chain a submit_suite call after this one to write and run in "
+        "one message.",
         {
             "code": {
                 "type": "string",
-                "description": (
-                    "The suite source as plain code. Without it, the last "
-                    "```python block of your message is committed instead."
-                ),
+                "description": "The suite source as plain code.",
             },
             "mode": {
                 "type": "string",
@@ -1611,7 +1543,7 @@ class WriteSuiteTool:
                 ),
             },
         },
-        [],
+        ["code"],
     )
 
     def __init__(self, conversation: Conversation) -> None:
@@ -1623,11 +1555,10 @@ class WriteSuiteTool:
         self._conversation = conversation
 
     def __call__(self, *, code: str = "", mode: str = "overwrite") -> str:
-        """Commits the suite the ``code`` argument carries, else the last block.
+        """Commits the suite that the ``code`` argument carries.
 
         Args:
-            code: The suite source as plain code or, when empty, the last
-                ```python block of the model's current answer is committed.
+            code: The suite source as plain code.
             mode: ``overwrite`` replaces the suite with the source (the
                 default), ``append`` joins its new tests to the end of the
                 existing suite.
@@ -1636,26 +1567,23 @@ class WriteSuiteTool:
             The result message for the model.
         """
         conversation = self._conversation
-        source = code if code.strip() else (_final_block(conversation.last_answer) or "")
 
-        if not source.strip():
+        if not code.strip():
             conversation.empty_commit_streak += 1
 
             return (
-                "write_suite: nothing to commit: no code argument and no "
-                "```python block in your message. Put the FULL suite source "
-                "(imports and every test_ function) in this call's code "
-                "argument (or in one ```python block at the END of THIS "
-                "message) and call write_suite again. A message that only "
-                "announces the tests commits nothing."
+                "write_suite: nothing to commit: your call had no code "
+                "argument. Put the FULL suite source (imports and every "
+                "test_ function) in this call's code argument and call "
+                "write_suite again."
             )
 
         conversation.empty_commit_streak = 0
 
         if str(mode).strip().lower() == "append":
-            conversation.suite_source = _join_suite(conversation.suite_source, source)
+            conversation.suite_source = _join_suite(conversation.suite_source, code)
         else:
-            conversation.suite_source = source
+            conversation.suite_source = code
 
         return (
             f"write_suite: your suite source now holds "
@@ -1665,15 +1593,14 @@ class WriteSuiteTool:
 
 
 class UseBackupTool:
-    """The ``use_backup`` tool: take the text banked from a cut-off answer."""
+    """The ``use_backup`` tool: take the code banked from a cut-off write_suite."""
 
     schema = _tool(
         "use_backup",
-        "Take the suite text kept when your last answer was cut off at the "
-        "output limit, instead of writing it again: with mode='append' "
-        "(default) it joins your current suite, with mode='overwrite' it "
-        "replaces it. The text may end mid statement: fix that with edit "
-        "then submit_suite.",
+        "Take the code saved when a write_suite call was cut off mid stream, "
+        "instead of writing it again. With mode='append' (default) it joins "
+        "the code to your current suite, with mode='overwrite' it replaces it. "
+        "The code may end mid statement: fix that with edit then submit_suite.",
         {
             "mode": {
                 "type": "string",
@@ -1706,9 +1633,8 @@ class UseBackupTool:
 
         if not conversation.backup.strip():
             return (
-                "use_backup: nothing is banked. The backup holds the suite "
-                "text of an answer cut off at the output limit. Keep writing "
-                "instead."
+                "use_backup: nothing is banked. The backup holds the code of "
+                "a write_suite call cut off mid stream. Keep writing instead."
             )
 
         if str(mode).strip().lower() == "overwrite":

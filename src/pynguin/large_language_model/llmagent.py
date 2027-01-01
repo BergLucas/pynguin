@@ -25,6 +25,11 @@ from typing import TYPE_CHECKING, Any, cast
 with contextlib.suppress(ImportError):
     import openai  # noqa: F401
 
+try:
+    from partialjson.json_parser import JSONParser
+except ImportError:
+    JSONParser = None  # type: ignore[assignment, misc]
+
 import pynguin.configuration as config
 import pynguin.utils.statistics.stats as stat
 from pynguin.analyses.module import import_module
@@ -159,13 +164,6 @@ _BACKUP_SAVED_NOTICE = (
     " What you had written is kept: call use_backup to take it, or ignore it and continue writing."
 )
 
-_PLAIN_BLOCK_NOTICE = (
-    "Your answer held a ```python block but no tool call, so nothing was "
-    "written or run. What you wrote is kept in the backup: call use_backup "
-    "to take it into your suite, or send the block again in the same message "
-    "as a write_suite call, then run it with submit_suite."
-)
-
 _SEEDED_FRESH_NOTICE = (
     "Your previous session on this module ended in a loop of repeated tool calls "
     "and wrote no suite, so the harness opened a fresh conversation and seeded its "
@@ -183,7 +181,9 @@ _CONTEXT_FULL_NOTICE = (
     "stands."
 )
 
-_CONTEXT_BACKUP_NOTICE = " Your last answer was cut off mid-suite: use_backup takes it in."
+_CONTEXT_BACKUP_NOTICE = (
+    " Your last write_suite call was cut off mid-suite: call use_backup to take it into your suite."
+)
 
 
 def _seed_import_suite(conversation: Conversation) -> str:
@@ -428,7 +428,7 @@ class _HarnessSession:
         )
         notice = _CONTEXT_FULL_NOTICE.format(state=self._context_state_text())
 
-        if self.conversation.bank_backup(self.conversation.last_answer):
+        if self.conversation.backup.strip():
             notice += _CONTEXT_BACKUP_NOTICE
 
         self.messages = [dict(message) for message in self.request.messages]
@@ -528,14 +528,13 @@ class _HarnessSession:
             self.conversation.suite_source
         ):
             return (
-                f"You spent {seen} reads and probes and your suite"
-                " still has no test. Write one now: call write_suite with a few"
-                " tests from what you have already seen as its code argument"
-                " (or put them in a ```python block at the END of this"
-                " message), then call submit_suite. Tests bank their coverage"
-                " the moment they run, so an early imperfect test is worth more"
-                " than another read; after submitting, reads and probes are"
-                " yours again."
+                f"You spent {seen} reads and probes and your suite "
+                "still has no test. Write one now: call write_suite with a few "
+                "tests from what you have already seen as its code argument, "
+                "then call submit_suite. Tests bank their coverage "
+                "the moment they run, so an early imperfect test is worth more "
+                "than another read; after submitting, reads and probes are "
+                "yours again."
             )
 
         if (
@@ -638,9 +637,9 @@ class _HarnessSession:
                 return (
                     "You have not submitted any test yet, so nothing was ever "
                     "run or measured, while you have a banked half-suite from "
-                    "a cut-off answer: call use_backup to take it into your "
-                    "suite, fix its cut-off end with replace_test and run it "
-                    "with submit_suite now."
+                    "a cut-off write_suite call: call use_backup to take it "
+                    "into your suite, fix its cut-off end with replace_test "
+                    "or edit and run it with submit_suite now."
                 )
 
             if not conversation.suite_source.strip():
@@ -1461,6 +1460,7 @@ class LLMAgent:  # noqa: PLR0904
         session: _HarnessSession,
         record: LLMCallRecord,
         text: str,
+        calls: list[dict],
     ) -> bool:
         """Handles a turn that ended mid answer (at the output cap, or on a stream that died).
 
@@ -1468,18 +1468,38 @@ class LLMAgent:  # noqa: PLR0904
             session: The session the turn ran in.
             record: The turn's trace record, for the continuation's parent id.
             text: The partial answer text.
+            calls: The serialised tool calls the cut-off turn streamed, if any.
 
         Returns:
             True when the conversation is over, False when the next turn goes out.
         """
         limit = config.configuration.large_language_model.harness_output_limit_continuations
         session.cut_offs += 1
-        saved = session.conversation.bank_backup(text)
+
+        if JSONParser is not None:
+            parser = JSONParser()
+
+            for call in calls:
+                function = call["function"]
+
+                if function["name"] != "write_suite":
+                    continue
+
+                with contextlib.suppress(Exception):
+                    parsed = parser.parse(function["arguments"])
+                    code = parsed.get("code") if isinstance(parsed, dict) else None
+
+                    if isinstance(code, str) and code.strip():
+                        session.conversation.backup = code
+                        break
+
         session.messages.append({"role": "assistant", "content": text})
 
         if session.cut_offs <= limit:
             session.continuation_of = record.call_id
-            notice = _OUTPUT_LIMIT_NOTICE + (_BACKUP_SAVED_NOTICE if saved else "")
+            notice = _OUTPUT_LIMIT_NOTICE + (
+                _BACKUP_SAVED_NOTICE if session.conversation.backup else ""
+            )
             session.messages.append({"role": "user", "content": notice})
             return False
 
@@ -1510,10 +1530,6 @@ class LLMAgent:  # noqa: PLR0904
             True when the conversation is over, False when the next turn goes out.
         """
         session.messages.append({"role": "assistant", "content": text})
-
-        if session.conversation.bank_backup(text):
-            session.messages.append({"role": "user", "content": _PLAIN_BLOCK_NOTICE})
-            return False
 
         verdict = session.finish_guard()
 
@@ -1583,7 +1599,6 @@ class LLMAgent:  # noqa: PLR0904
         text = message.content or ""
         session.content = text or session.content
         record.response = text
-        session.conversation.last_answer = text
 
         self._sync_usage()
         seconds = self._llm_calls_timer / 1e9
@@ -1595,7 +1610,7 @@ class LLMAgent:  # noqa: PLR0904
         if session.stream_turns and (
             usage.finish_reason == "length" or (usage.error is not None and text)
         ):
-            done = self._continue_cut_off_turn(session, record, text)
+            done = self._continue_cut_off_turn(session, record, text, calls)
         else:
             session.cut_offs = 0
             session.continuation_of = None

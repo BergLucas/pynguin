@@ -74,12 +74,10 @@ WRITE_STORED = (
     "write_suite: your suite source now holds 1 test functions. Call submit_suite to run them."
 )
 
-NO_BLOCK = (
-    "write_suite: nothing to commit: no code argument and no ```python block in "
-    "your message. Put the FULL suite source (imports and every test_ function) "
-    "in this call's code argument (or in one ```python block at the END of THIS "
-    "message) and call write_suite again. A message that only announces the "
-    "tests commits nothing."
+NO_CODE = (
+    "write_suite: nothing to commit: your call had no code argument. Put the "
+    "FULL suite source (imports and every test_ function) in this call's code "
+    "argument and call write_suite again."
 )
 
 SUITE_EMPTY = (
@@ -504,36 +502,23 @@ def test_function_coverage_without_snapshot(cover):
     assert function(symbol="add") == f"get_function_coverage: {NO_TESTS}"
 
 
-def test_write_suite_commits_the_answer_block(conversation):
-    conversation.suite_source = "def test_old():\n    pass\n"
-    conversation.last_answer = "Here is the suite:\n```python\ndef test_a():\n    assert 1\n```"
-
-    assert WriteSuiteTool(conversation)() == WRITE_STORED
-    assert conversation.suite_source == "def test_a():\n    assert 1\n"
-
-
-def test_write_suite_without_a_block_is_refused(conversation):
+def test_write_suite_without_a_code_is_refused(conversation):
     conversation.suite_source = "def test_a():\n    pass\n"
-    conversation.last_answer = "I will write the tests now."
     write = WriteSuiteTool(conversation)
 
-    assert write() == NO_BLOCK
+    assert write() == NO_CODE
     assert conversation.suite_source == "def test_a():\n    pass\n"
-    conversation.last_answer = "still nothing"
-    assert write() == NO_BLOCK
+    assert write(code="") == NO_CODE
     assert conversation.empty_commit_streak == 2
-    conversation.last_answer = "```python\ndef test_b():\n    pass\n```"
-    assert write() == WRITE_STORED
+    assert write(code="def test_b():\n    pass\n") == WRITE_STORED
     assert conversation.empty_commit_streak == 0
-    conversation.last_answer = "nothing again"
-    assert write() == NO_BLOCK
+    assert write() == NO_CODE
 
 
-def test_write_suite_append_joins_the_block_after_the_suite(conversation):
+def test_write_suite_append_joins_the_code_after_the_suite(conversation):
     conversation.suite_source = "import pytest\n\n\ndef test_a():\n    pass\n"
-    conversation.last_answer = "```python\ndef test_b():\n    assert 2\n```"
 
-    assert WriteSuiteTool(conversation)(mode="append") == (
+    assert WriteSuiteTool(conversation)(code="def test_b():\n    assert 2\n", mode="append") == (
         "write_suite: your suite source now holds 2 test functions. Call submit_suite to run them."
     )
     assert conversation.suite_source == (
@@ -541,25 +526,19 @@ def test_write_suite_append_joins_the_block_after_the_suite(conversation):
     )
 
 
-def test_write_suite_append_on_an_empty_suite_stores_the_block(conversation):
-    conversation.last_answer = "```python\nimport pytest\n\n\ndef test_a():\n    pass\n```"
-
-    assert WriteSuiteTool(conversation)(mode="append") == WRITE_STORED
+def test_write_suite_append_on_an_empty_suite_stores_the_code(conversation):
+    assert (
+        WriteSuiteTool(conversation)(
+            code="import pytest\n\n\ndef test_a():\n    pass\n", mode="append"
+        )
+        == WRITE_STORED
+    )
     assert conversation.suite_source == "import pytest\n\n\ndef test_a():\n    pass\n"
 
 
 def test_write_suite_commits_the_code_argument(conversation):
-    conversation.last_answer = "Here are the tests:"
-
     assert WriteSuiteTool(conversation)(code="def test_a():\n    assert 1\n") == WRITE_STORED
     assert conversation.suite_source == "def test_a():\n    assert 1\n"
-
-
-def test_write_suite_prefers_the_code_over_the_block(conversation):
-    conversation.last_answer = "```python\ndef test_from_block():\n    pass\n```"
-
-    assert WriteSuiteTool(conversation)(code="def test_from_code():\n    pass\n") == WRITE_STORED
-    assert conversation.suite_source == "def test_from_code():\n    pass\n"
 
 
 def test_write_suite_appends_the_code_argument(conversation):
@@ -573,18 +552,10 @@ def test_write_suite_appends_the_code_argument(conversation):
     )
 
 
-def test_write_suite_with_a_blank_code_falls_back_to_the_block(conversation):
-    conversation.last_answer = "```python\ndef test_a():\n    pass\n```"
-
-    assert WriteSuiteTool(conversation)(code="   ") == WRITE_STORED
-    assert conversation.suite_source == "def test_a():\n    pass\n"
-
-
-def test_write_suite_append_without_a_block_is_refused(conversation):
+def test_write_suite_append_without_a_code_is_refused(conversation):
     conversation.suite_source = "def test_a():\n    pass\n"
-    conversation.last_answer = "I will add the tests now."
 
-    assert WriteSuiteTool(conversation)(mode="append") == NO_BLOCK
+    assert WriteSuiteTool(conversation)(mode="append") == NO_CODE
     assert conversation.suite_source == "def test_a():\n    pass\n"
 
 
@@ -730,21 +701,14 @@ def test_edit_takes_a_single_step_object(conversation):
     assert conversation.suite_source == "import math as np\n"
 
 
-def test_the_backup_is_banked_from_a_cut_off_block(conversation):
-    assert not conversation.bank_backup("thinking about the module...")
-    assert not conversation.backup
-    assert conversation.bank_backup("```python\ndef test_a():\n    ass")
-    assert conversation.backup == "def test_a():\n    ass"
-
-
 def test_use_backup_appends_the_banked_text(conversation):
     use = UseBackupTool(conversation)
 
     assert use() == (
-        "use_backup: nothing is banked. The backup holds the suite text of an "
-        "answer cut off at the output limit. Keep writing instead."
+        "use_backup: nothing is banked. The backup holds the code of a "
+        "write_suite call cut off mid stream. Keep writing instead."
     )
-    conversation.bank_backup("```python\ndef test_b():\n    ass")
+    conversation.backup = "def test_b():\n    ass"
     conversation.suite_source = "def test_a():\n    pass\n"
 
     assert use() == (
@@ -755,7 +719,7 @@ def test_use_backup_appends_the_banked_text(conversation):
 
 
 def test_use_backup_overwrites_the_suite(conversation):
-    conversation.bank_backup("```python\ndef test_b():\n    ass")
+    conversation.backup = "def test_b():\n    ass"
 
     assert UseBackupTool(conversation)(mode="overwrite") == (
         "use_backup: your suite source is now the banked text (2 lines, 1 test "
@@ -794,18 +758,6 @@ def test_branch_totals_count_the_outcomes_of_the_starting_line():
 
     assert tools_module._branch_totals(entry) == {2: [2, 3]}
     assert tools_module._branch_totals({}) == {}
-
-
-def test_final_block_is_the_suite_only_at_the_answer_end():
-    closed = "here:\n```python\ndef test_a():\n    assert 1\n```"
-
-    assert tools_module._final_block(closed) == "def test_a():\n    assert 1\n"
-    assert tools_module._final_block("```python\nx\n```\nnot this") is None
-
-    open_block = "```python\ndef test_a():\n    ass"
-
-    assert tools_module._final_block(open_block) == "def test_a():\n    ass"
-    assert tools_module._final_block("prose only") is None
 
 
 def test_test_function_names_lists_module_level_tests():

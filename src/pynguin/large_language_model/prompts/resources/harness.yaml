@@ -39,21 +39,10 @@ system_message: |
   5. When the module is covered as far as you can get, answer without calling
      a tool: that ends the session.
 
-  `write_suite` performs a safe write when you omit its `code` argument: it
-  then commits the ```python block at the END of the message that calls it.
-  When a request timeout or a context restart leaves the message partially
-  written, what you wrote so far can be restored with `use_backup` instead of
-  being lost. Example:
-
-      Here are the first tests for `parse_int`:
-      ```python
-      from demo.parser import parse_int
-
-      def test_parse_int_zero():
-          result = parse_int("0")
-          assert result == 0
-      ```
-      [calls write_suite without the code argument, then submit_suite to run them]
+  `write_suite` takes the suite source as its `code` argument. When an output
+  limit or a context restart cuts a `write_suite` call off mid stream, the
+  code it had written so far is kept and can be restored with `use_backup`
+  instead of being lost.
 
   Rules that always apply:
   - Do the work with tool calls, not with prose: describing the tests you plan

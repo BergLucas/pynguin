@@ -247,7 +247,7 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self._llm_accounting.search_started()
         self.before_search_start()
-        self.model.set_search_deadline(self._find_search_deadline())
+        self.model.search_deadline = self._find_search_deadline()
         self._goals_manager = _GoalsManager(
             self._test_case_fitness_functions,
             self._archive,

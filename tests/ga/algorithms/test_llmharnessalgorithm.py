@@ -47,6 +47,7 @@ def algorithm():
         algorithm = LLMHarnessAlgorithm()
 
     algorithm.model = MagicMock()
+    algorithm.model.search_deadline = None
     algorithm.model.generate_tests_with_tools.return_value = _conversation(
         "def test_a():\n    assert 0 == 0\n", 42.0
     )
@@ -67,7 +68,7 @@ def test_generate_tests_sets_the_deadline_and_runs_the_conversation(algorithm, m
     with patch.object(stat, "track_output_variable") as tracked:
         suite = algorithm.generate_tests()
 
-    algorithm.model.set_search_deadline.assert_called_once_with(1234.5)
+    assert algorithm.model.search_deadline == 1234.5
     algorithm.model.generate_tests_with_tools.assert_called_once()
     algorithm.model.cancel_all.assert_called_once()
     assert suite.size() == 0
@@ -104,8 +105,9 @@ def test_run_conversation_builds_the_prompt_from_the_configuration(algorithm, mo
         harness_module, "get_visibility_instructions", lambda: "only public members"
     )
     monkeypatch.setattr(harness_module.time, "monotonic", lambda: 700.0)
+    algorithm.model.search_deadline = 1000.0
 
-    algorithm._run_conversation(1000.0)
+    algorithm._run_conversation()
 
     request, prompt, cluster = algorithm.model.generate_tests_with_tools.call_args.args
     roles = [message["role"] for message in request.messages]
@@ -123,7 +125,7 @@ def test_run_conversation_builds_the_prompt_from_the_configuration(algorithm, mo
 def test_run_conversation_sends_the_configured_turn_bound(algorithm):
     config.configuration.large_language_model.harness_max_turns = 17
 
-    algorithm._run_conversation(None)
+    algorithm._run_conversation()
 
     kwargs = algorithm.model.generate_tests_with_tools.call_args.kwargs
 
@@ -134,21 +136,22 @@ def test_run_conversation_exports_the_conversation_state(algorithm):
     conversation = _conversation("def test_a():\n    assert 0 == 0\n", 63.0)
     algorithm.model.generate_tests_with_tools.return_value = conversation
 
-    algorithm._run_conversation(None)
+    algorithm._run_conversation()
 
     assert algorithm.raw_export_source == conversation.suite_source
     assert algorithm.last_run == {"percent": 63.0}
 
 
 def test_session_info_is_empty_without_a_deadline(algorithm):
-    assert not algorithm._session_info(None)
+    assert not algorithm._session_info()
 
 
 def test_session_info_states_the_budget(algorithm, monkeypatch):
     monkeypatch.setattr(harness_module.datetime, "datetime", _FrozenDate)
     monkeypatch.setattr(harness_module.time, "monotonic", lambda: 700.0)
+    algorithm.model.search_deadline = 1000.0
 
-    assert algorithm._session_info(1000.0) == (
+    assert algorithm._session_info() == (
         "This session started at 2026-01-02 03:04:05 UTC with a wall-clock budget"
         " of 300 seconds: the search ends at the deadline whether or not you are"
         " done, and everything you have not submitted by then is lost. Call"

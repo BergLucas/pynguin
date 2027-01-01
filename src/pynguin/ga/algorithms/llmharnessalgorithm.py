@@ -40,16 +40,14 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self.before_search_start()
 
-        deadline = self._find_search_deadline()
-
-        self.model.set_search_deadline(deadline)
+        self.model.search_deadline = self._find_search_deadline()
 
         self._reset_llm_statistics()
 
         self.before_first_search_iteration(self.create_test_suite([]))
 
         try:
-            self._run_conversation(deadline)
+            self._run_conversation()
         finally:
             self.model.cancel_all()
 
@@ -57,17 +55,13 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
 
         return self._finalize_generation()
 
-    def _run_conversation(self, deadline: float | None) -> None:
-        """Opens the harness conversation and lets the model drive it.
-
-        Args:
-            deadline: The search time deadline.
-        """
+    def _run_conversation(self) -> None:
+        """Opens the harness conversation and lets the model drive it."""
         llm_config = config.configuration.large_language_model
         prompt = HarnessPrompt(
             module_name=config.configuration.module_name,
             module_path=get_importable_module_path(),
-            session_info=self._session_info(deadline),
+            session_info=self._session_info(),
             visibility_instructions=get_visibility_instructions(),
         )
         conversation = self.model.generate_tests_with_tools(
@@ -79,16 +73,15 @@ class LLMHarnessAlgorithm(LLMOnlyAlgorithm):
         self.raw_export_source = conversation.suite_source
         self.last_run = conversation.last_run
 
-    def _session_info(self, deadline: float | None) -> str:
+    def _session_info(self) -> str:
         """The wall-clock situation the model starts from, for the first prompt.
-
-        Args:
-            deadline: The search time deadline.
 
         Returns:
             The start time and budget prose, or an empty string when no search
             time budget is configured.
         """
+        deadline = self.model.search_deadline
+
         if deadline is None:
             return ""
 

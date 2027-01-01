@@ -143,7 +143,7 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
 
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
         self.before_search_start()
-        self.model.set_search_deadline(self._find_search_deadline())
+        self.model.search_deadline = self._find_search_deadline()
         self._number_of_goals = len(self._test_case_fitness_functions)
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
         self._reset_llm_statistics()

@@ -250,8 +250,8 @@ through `submit_suite`, a real pytest subprocess under coverage.py. Subclasses
 `LLMOnlyAlgorithm` only for the agent and statistics plumbing: the archive stays empty, and
 `generator.finalize_generation_result` exports the model's last suite source verbatim
 (`raw_export_source`) with no deserialisation, assertions or minimisation. The wall-clock
-budget comes from the `MaxSearchTimeStoppingCondition` (`search_deadline`), shared with the
-conversation's finish guard and the `budget_left` tool.
+budget comes from the `MaxSearchTimeStoppingCondition` and `_find_search_deadline`, shared
+with the conversation's finish guard and the `budget_left` tool.
 
 ## MIO Algorithm
 

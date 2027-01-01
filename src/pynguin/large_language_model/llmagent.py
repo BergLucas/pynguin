@@ -1305,21 +1305,26 @@ class LLMAgent:  # noqa: PLR0904
         """
         return self._client
 
+    @property
+    def search_deadline(self) -> float | None:
+        """The wall-clock deadline of the running search.
+
+        Every LLM request this agent sends clamps its timeout to the time left
+        and starts nothing new once the deadline has passed.
+
+        Returns:
+            The wall-clock deadline, or *None* for no deadline.
+        """
+        return self._search_deadline
+
+    @search_deadline.setter
+    def search_deadline(self, deadline: float | None) -> None:
+        self._search_deadline = deadline
+
     def cancel_all(self) -> None:
         """Cancel all in-flight requests and close client connections."""
         if hasattr(self, "_client") and hasattr(self._client, "cancel_all"):
             self._client.cancel_all()
-
-    def set_search_deadline(self, deadline: float | None) -> None:
-        """Set the wall-clock deadline of the running search.
-
-        Every LLM request this agent sends afterwards clamps its timeout to the
-        time left and starts nothing new once the deadline has passed.
-
-        Args:
-            deadline: The wall-clock deadline, or *None* for no deadline.
-        """
-        self._search_deadline = deadline
 
     def _send_turn(
         self,
